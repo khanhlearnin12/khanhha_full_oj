@@ -26,6 +26,8 @@ const BRACKET_PAIRS: Record<string, string> = {
 
 const CLOSING_BRACKETS = new Set(Object.values(BRACKET_PAIRS));
 
+const QUOTE_CHARS = new Set(["'", '"']);
+
 export default function CodeEditor({ value, language, onChange, onSubmitShortcut }: Props) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const preRef = useRef<HTMLPreElement | null>(null);
@@ -66,7 +68,7 @@ export default function CodeEditor({ value, language, onChange, onSubmitShortcut
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.altKey && e.key === "Enter") {
+    if ((e.altKey || e.metaKey) && e.key === "Enter") {
       e.preventDefault();
       onSubmitShortcut?.();
       return;
@@ -90,6 +92,27 @@ export default function CodeEditor({ value, language, onChange, onSubmitShortcut
       return;
     }
 
+    // Auto-close quotes: ' and " -> '' / "" (also wraps selected text)
+    if (!e.ctrlKey && !e.metaKey && !e.altKey && QUOTE_CHARS.has(e.key)) {
+      // Skip over an existing matching quote
+      if (start === end && value[start] === e.key) {
+        e.preventDefault();
+        target.selectionStart = target.selectionEnd = start + 1;
+        return;
+      }
+
+      e.preventDefault();
+      const quote = e.key;
+      const selected = value.slice(start, end);
+      const updated = value.slice(0, start) + quote + selected + quote + value.slice(end);
+      if (selected.length > 0) {
+        applyEdit(updated, start + 1, end + 1);
+      } else {
+        applyEdit(updated, start + 1);
+      }
+      return;
+    }
+
     // Skip over matching closing bracket when typing ) ] }
     if (
       !e.ctrlKey &&
@@ -104,20 +127,25 @@ export default function CodeEditor({ value, language, onChange, onSubmitShortcut
       return;
     }
 
-    // Delete empty bracket pair on Backspace: (|) -> empty
+    // Delete empty bracket/quote pair on Backspace: (|), [|], {|}, '|', "|" -> empty
     if (
       e.key === "Backspace" &&
       !e.ctrlKey &&
       !e.metaKey &&
       !e.altKey &&
       start === end &&
-      start > 0 &&
-      BRACKET_PAIRS[value[start - 1]] === value[start]
+      start > 0
     ) {
-      e.preventDefault();
-      const updated = value.slice(0, start - 1) + value.slice(start + 1);
-      applyEdit(updated, start - 1);
-      return;
+      const prev = value[start - 1];
+      const next = value[start];
+      const isEmptyBracketPair = BRACKET_PAIRS[prev] === next;
+      const isEmptyQuotePair = QUOTE_CHARS.has(prev) && prev === next;
+      if (isEmptyBracketPair || isEmptyQuotePair) {
+        e.preventDefault();
+        const updated = value.slice(0, start - 1) + value.slice(start + 1);
+        applyEdit(updated, start - 1);
+        return;
+      }
     }
 
     if (e.key === "Tab") {

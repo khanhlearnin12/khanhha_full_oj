@@ -1302,7 +1302,9 @@ export default function App() {
                       if (!isSubmitting) void handleCodeSubmit();
                     }}
                   />
-                  <p className="muted shortcut-hint">{t(locale, "shortcutHint").split("Alt + Enter")[0]}<kbd>Alt</kbd> + <kbd>Enter</kbd>{t(locale, "shortcutHint").split("Alt + Enter")[1]}</p>
+                  <p className="muted shortcut-hint">
+                    {t(locale, "shortcutHintPrefix")} <kbd>Alt</kbd>/<kbd>Cmd</kbd> + <kbd>Enter</kbd> {t(locale, "shortcutHintSuffix")}
+                  </p>
 
                   {result && (
                     <div style={{ marginTop: 18 }}>

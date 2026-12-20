@@ -45,7 +45,7 @@ full_oj/
 │       ├── App.css
 │       ├── index.css
 │       ├── types.ts
-│       ├── CodeEditor.tsx    # editor code có syntax highlight + shortcut Alt+Enter
+│       ├── CodeEditor.tsx    # editor code có syntax highlight + shortcut submit (Alt/Cmd+Enter) + auto-close ngoặc/ngoặc kép
 │       ├── Snow.tsx          # hiệu ứng tuyết nền
 │       ├── Fireworks.tsx     # pháo hoa khi AC toàn bộ test
 │       ├── BackgroundSlideshow.tsx # đổi ảnh nền mỗi 10s (opacity 0.33)
@@ -111,7 +111,7 @@ Các script (trong `package.json`):
 
 - `src/main.tsx`: entry point, mount React vào `#root`, import `App`.
 - `src/App.tsx`: toàn bộ logic UI + gọi API (state, 2 tab Gym/Management, form upload, submit, lịch sử submission, theme/snow/fireworks).
-- `src/CodeEditor.tsx`: editor code (overlay highlight bằng Prism + textarea), hỗ trợ Tab, auto-indent, tự đóng cặp ngoặc `( [ {` → `() [] {}` (kèm bọc vùng chọn, nhảy qua ngoặc đóng, xoá cặp bằng Backspace, Enter tách dòng giữa ngoặc), `Alt + Enter` để submit.
+- `src/CodeEditor.tsx`: editor code (overlay highlight bằng Prism + textarea), hỗ trợ Tab, auto-indent, tự đóng cặp ngoặc `( [ { ' "` → `() [] {} '' ""` (kèm bọc vùng chọn, nhảy qua ngoặc đóng, xoá cặp bằng Backspace, Enter tách dòng giữa ngoặc), `Alt + Enter` / `Cmd + Enter` (macOS) để submit.
 - `src/CodeViewer.tsx`: xem code submission dạng read-only có highlight Prism + line numbers.
 - `src/Snow.tsx`: hiệu ứng tuyết canvas (có thể bật/tắt).
 - `src/Fireworks.tsx`: canvas pháo hoa chúc mừng khi `overall === "AC"` và mọi test đều AC (tự tắt sau ~4.5s).
@@ -172,7 +172,11 @@ Các script (trong `package.json`):
 - `CodeEditor` xử lý phím trong editor:
   - `Tab`: chèn 4 dấu cách.
   - `Enter`: auto-indent theo dòng hiện tại.
-  - `Alt + Enter`: gọi `onSubmitShortcut()` -> `handleCodeSubmit()` nếu không đang chấm.
+  - Gõ `(`, `[`, `{`, `'`, `"`: tự chèn cặp đóng tương ứng `()`, `[]`, `{}`, `''`, `""` và đặt con trỏ ở giữa (nếu có bôi đen sẽ bọc vùng chọn).
+  - Gõ `)`, `]`, `}`, `'`, `"` khi ký tự kế tiếp trùng ký tự đóng: nhảy qua (skip) thay vì chèn thêm.
+  - `Backspace` giữa một cặp rỗng (`()`, `[]`, `{}`, `''`, `""`): xoá cả cặp.
+  - `Enter` giữa cặp ngoặc `()`, `[]`, `{}`: tách thành 3 dòng và giữ indent.
+  - `Alt + Enter` hoặc `Cmd + Enter` (macOS): gọi `onSubmitShortcut()` -> `handleCodeSubmit()` nếu không đang chấm.
 - `handleUploadSubmit(e)`: form Management, gửi `FormData` gồm `problem_id`, `title`, `statement`, `zip_file`, nhiều `images` và nhiều `pdf_files` tới `POST /api/problems`; reset form, reload danh sách, tự chọn bài vừa tạo.
 - `handleUploadImagesForSelected(e)` / `handleUploadPdfsForSelected(e)`: gửi `POST /api/problems/{id}/images` hoặc `/pdfs`, refresh chi tiết bài + danh sách.
 - `handleCodeSubmit()`: `POST /api/submit` với `{ problem_id, language, code, time_limit }`; hiển thị kết quả, reload submissions, lưu `submission_id`, bật pháo hoa nếu AC toàn bộ test.
@@ -598,6 +602,18 @@ Phần này ghi lại các cập nhật đã làm trong phiên làm việc gần
   - `npm --prefix local-oj-ui run lint` (0 errors, 1 warning sẵn có `set-state-in-effect` trong `App.tsx`).
   - Test luồng API Problemset end-to-end (list, unassigned, create có password, verify ẩn hash/salt, locked 403 khi sai mật khẩu, unlock lấy token, đọc bài khi đúng token, update status/tags/clear_password, validate status sai 400, delete không xoá bài gốc) — tất cả đều pass và dữ liệu tạm đã được dọn sạch.
   - Kiểm tra thứ tự route FastAPI: `/api/problemsets/manage` và `/api/problemsets/unassigned` đứng trước `/api/problemsets/{ps_id}`.
+
+### 17) Shortcut submit cho macOS + tự đóng ngoặc kép/ngoặc đơn trong CodeEditor
+- **`local-oj-ui/src/CodeEditor.tsx`**:
+  - Thêm nhận diện `Cmd + Enter` (`e.metaKey && e.key === "Enter"`) để submit, giữ nguyên `Alt + Enter` cho các hệ khác.
+  - Thêm tự đóng ngoặc kép và ngoặc đơn: gõ `'` hoặc `"` sẽ tự chèn `''` / `""` và đặt con trỏ ở giữa (nếu đang bôi đen sẽ bọc vùng chọn).
+  - Khi ký tự kế tiếp đã là cùng dấu `'` / `"` thì bấm `'` / `"` sẽ nhảy qua (skip) thay vì chèn trùng.
+  - `Backspace` giữa cặp rỗng `''` hoặc `""` sẽ xoá cả hai dấu.
+  - Vẫn giữ nguyên hành vi cũ cho `()`, `[]`, `{}`, Tab, auto-indent và tách dòng giữa ngoặc.
+- **`local-oj-ui/src/App.tsx` + `local-oj-ui/src/i18n.ts`**:
+  - Cập nhật hint dưới editor thành `Alt/Cmd + Enter` (đa ngôn ngữ vi/en/zh-TW) để người dùng macOS thấy rõ phím tắt.
+- **Kiểm tra**:
+  - `npm --prefix local-oj-ui run build` (pass).
 
 ### problem_meet
 
