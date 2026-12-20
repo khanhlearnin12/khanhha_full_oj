@@ -1,0 +1,1446 @@
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import tempfile
+import time
+import zipfile
+from pathlib import Path
+from typing import List, Optional
+
+from fastapi import FastAPI, File, Form, Header, HTTPException, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+from pydantic import BaseModel
+
+app = FastAPI(title="Local CSES-Style OJ")
+BASE_DIR = Path(__file__).resolve().parent
+DATA_DIR = BASE_DIR / "oj_data"
+DATA_DIR.mkdir(exist_ok=True)
+UI_DIST = BASE_DIR.parent / "local-oj-ui" / "dist"
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:8000", "http://127.0.0.1:8000"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
+
+
+ALLOWED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg"}
+ALLOWED_IMAGE_TYPES = {
+    "image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp", "image/svg+xml",
+}
+ALLOWED_PDF_EXTS = {".pdf"}
+ALLOWED_PDF_TYPES = {"application/pdf"}
+ALLOWED_ASSET_EXTS = ALLOWED_IMAGE_EXTS | ALLOWED_PDF_EXTS
+
+BULK_MAX_UPLOAD_MB = 500
+BULK_MAX_FILES = 5000
+BULK_MAX_UNCOMPRESSED_MB = 1024
+
+JUDGE_MODE = os.getenv("JUDGE_MODE", "local").strip().lower()  # local | docker
+RUNNER_IMAGE = os.getenv("RUNNER_IMAGE", "local-oj-runner:latest").strip()
+RUNNER_MEMORY = os.getenv("RUNNER_MEMORY", "256m").strip()
+RUNNER_CPUS = os.getenv("RUNNER_CPUS", "1").strip()
+RUNNER_PIDS = os.getenv("RUNNER_PIDS", "64").strip()
+
+
+def _is_hidden_or_macosx(rel_parts: tuple[str, ...]) -> bool:
+    for part in rel_parts:
+        if part.startswith(".") or part == "__MACOSX":
+            return True
+    return False
+
+
+def safe_extract_zip(
+    zf: zipfile.ZipFile,
+    dest_dir: Path,
+    allowed_exts: set[str] | None = None,
+    flatten: bool = False,
+    max_files: int = BULK_MAX_FILES,
+    max_bytes: int = BULK_MAX_UNCOMPRESSED_MB * 1024 * 1024,
+) -> tuple[int, int]:
+    """Safely extract zip contents protecting against Zip Slip, symlinks, and zip bombs."""
+    dest_resolved = dest_dir.resolve()
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    extracted_files = 0
+    extracted_bytes = 0
+
+    for member in zf.infolist():
+        if member.is_dir():
+            continue
+        # Skip symlinks (Unix mode 0120000)
+        if ((member.external_attr >> 16) & 0o170000) == 0o120000:
+            continue
+        member_path = Path(member.filename)
+        if member_path.is_absolute() or ".." in member_path.parts:
+            raise ValueError(f"Unsafe path in ZIP: {member.filename}")
+        if _is_hidden_or_macosx(member_path.parts):
+            continue
+
+        filename = member_path.name
+        if not filename:
+            continue
+        if allowed_exts is not None and member_path.suffix.lower() not in allowed_exts:
+            continue
+
+        extracted_files += 1
+        if extracted_files > max_files:
+            raise ValueError(f"ZIP vượt quá số lượng file cho phép ({max_files}).")
+        if extracted_bytes + max(member.file_size, 0) > max_bytes:
+            raise ValueError("ZIP vượt quá dung lượng giải nén tối đa.")
+
+        target = (dest_resolved / filename) if flatten else (dest_resolved / member_path)
+        target_resolved = target.resolve()
+        if dest_resolved not in target_resolved.parents:
+            raise ValueError(f"Unsafe destination path in ZIP: {member.filename}")
+
+        target_resolved.parent.mkdir(parents=True, exist_ok=True)
+        with zf.open(member) as src, target_resolved.open("wb") as dst:
+            while True:
+                chunk = src.read(65536)
+                if not chunk:
+                    break
+                extracted_bytes += len(chunk)
+                if extracted_bytes > max_bytes:
+                    raise ValueError("ZIP vượt quá dung lượng giải nén tối đa.")
+                dst.write(chunk)
+
+    return extracted_files, extracted_bytes
+
+
+def has_problem_payload(directory: Path) -> bool:
+    for child in directory.iterdir():
+        if child.name.startswith(".") or child.name == "__MACOSX":
+            continue
+        if child.is_file():
+            suffix = child.suffix.lower()
+            if (
+                suffix in ALLOWED_ASSET_EXTS
+                or suffix in {".zip", ".in", ".out"}
+                or child.name.lower() in {"meta.txt", "statement.txt"}
+            ):
+                return True
+    return False
+
+
+def discover_problem_dirs(root_dir: Path) -> list[Path]:
+    subdirs = sorted(
+        [
+            p
+            for p in root_dir.iterdir()
+            if p.is_dir() and not p.name.startswith(".") and p.name != "__MACOSX"
+        ],
+        key=lambda p: natural_key(p.name),
+    )
+    if len(subdirs) == 1 and not has_problem_payload(subdirs[0]):
+        nested = sorted(
+            [
+                p
+                for p in subdirs[0].iterdir()
+                if p.is_dir() and not p.name.startswith(".") and p.name != "__MACOSX"
+            ],
+            key=lambda p: natural_key(p.name),
+        )
+        if nested:
+            return nested
+    return subdirs
+
+
+def derive_problem_title(folder: Path, pdf_paths: list[Path]) -> str:
+    meta_file = folder / "meta.txt"
+    if meta_file.is_file():
+        meta_text = meta_file.read_text(encoding="utf-8", errors="replace").strip()
+        if meta_text:
+            return meta_text
+    if pdf_paths:
+        stem = pdf_paths[0].stem.strip()
+        if stem:
+            return stem
+    return folder.name.strip()
+
+
+def judge_in_docker(sub: "Submission", tests_dir: Path, stems: list[str]) -> dict:
+    """Compile and execute all test cases inside an isolated single-shot Docker container."""
+    ext_map = {"cpp": ".cpp", "c": ".c", "python": ".py"}
+    if sub.language not in ext_map:
+        raise HTTPException(status_code=400, detail="Ngôn ngữ không được hỗ trợ.")
+
+    with tempfile.TemporaryDirectory() as job_tmp:
+        job_dir = Path(job_tmp)
+        os.chmod(job_dir, 0o755)
+        src_name = f"main{ext_map[sub.language]}"
+        src_path = job_dir / src_name
+        src_path.write_text(sub.code, encoding="utf-8")
+        os.chmod(src_path, 0o644)
+
+        job_cfg = {
+            "language": sub.language,
+            "source_file": src_name,
+            "time_limit": sub.time_limit,
+            "stems": stems,
+        }
+        cfg_path = job_dir / "job.json"
+        cfg_path.write_text(json.dumps(job_cfg), encoding="utf-8")
+        os.chmod(cfg_path, 0o644)
+
+        docker_cmd = [
+            "docker",
+            "run",
+            "--rm",
+            "--network=none",
+            "--read-only",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            f"--memory={RUNNER_MEMORY}",
+            f"--cpus={RUNNER_CPUS}",
+            f"--pids-limit={RUNNER_PIDS}",
+            "--user",
+            "65534:65534",
+            "--tmpfs",
+            "/work:rw,exec,nosuid,size=64m",
+            "-v",
+            f"{job_dir.resolve()}:/job:ro",
+            "-v",
+            f"{tests_dir.resolve()}:/tests:ro",
+            RUNNER_IMAGE,
+            "python3",
+            "/judge/judge_runner.py",
+            "/job/job.json",
+        ]
+        outer_timeout = 15.0 + max(1, len(stems)) * (float(sub.time_limit) + 1.0)
+        try:
+            proc = subprocess.run(
+                docker_cmd,
+                capture_output=True,
+                text=True,
+                timeout=outer_timeout,
+            )
+        except FileNotFoundError:
+            raise HTTPException(
+                status_code=500,
+                detail="JUDGE_MODE=docker nhưng không tìm thấy lệnh docker trên máy.",
+            )
+        except subprocess.TimeoutExpired:
+            return {
+                "overall": "TLE",
+                "compile_error": None,
+                "results": [
+                    {
+                        "test": stem,
+                        "verdict": "TLE",
+                        "time_ms": round(sub.time_limit * 1000, 1),
+                        "detail": "Container exceeded total time limit",
+                    }
+                    for stem in stems
+                ],
+            }
+
+        if proc.returncode != 0:
+            return {
+                "overall": "RE",
+                "compile_error": None,
+                "results": [
+                    {
+                        "test": "runner",
+                        "verdict": "RE",
+                        "time_ms": 0.0,
+                        "detail": (proc.stderr or proc.stdout or f"Docker exit code: {proc.returncode}")[:500],
+                    }
+                ],
+            }
+
+        try:
+            return json.loads(proc.stdout)
+        except Exception:
+            return {
+                "overall": "RE",
+                "compile_error": None,
+                "results": [
+                    {
+                        "test": "runner",
+                        "verdict": "RE",
+                        "time_ms": 0.0,
+                        "detail": f"Invalid runner output: {proc.stdout[:400]}",
+                    }
+                ],
+            }
+
+PROBLEMSETS_FILE = DATA_DIR / "problemsets.json"
+ALLOWED_PROBLEMSET_STATUSES = {"not_yet", "start", "on_going", "end_time"}
+UNLOCK_TOKENS: dict[str, set[str]] = {}
+
+
+def hash_password(password: str, salt: Optional[str] = None) -> tuple[str, str]:
+    actual_salt = salt or secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode("utf-8"),
+        actual_salt.encode("utf-8"),
+        100_000,
+    ).hex()
+    return digest, actual_salt
+
+
+def verify_password(password: str, stored_hash: str, stored_salt: str) -> bool:
+    if not stored_hash or not stored_salt:
+        return False
+    candidate, _ = hash_password(password, stored_salt)
+    return hmac.compare_digest(candidate, stored_hash)
+
+
+def normalize_tags(tags: Optional[List[str] | str]) -> list[str]:
+    if tags is None:
+        return []
+    raw_items = tags.split(",") if isinstance(tags, str) else tags
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for item in raw_items:
+        tag = str(item).strip()
+        key = tag.lower()
+        if tag and key not in seen:
+            seen.add(key)
+            cleaned.append(tag)
+    return cleaned
+
+
+def load_problemsets() -> list[dict]:
+    if not PROBLEMSETS_FILE.exists():
+        return []
+    try:
+        data = json.loads(PROBLEMSETS_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def save_problemsets(items: list[dict]) -> None:
+    tmp_file = PROBLEMSETS_FILE.with_suffix(".tmp")
+    tmp_file.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp_file.replace(PROBLEMSETS_FILE)
+
+
+def slugify_problemset_id(raw: str, existing_ids: set[str]) -> str:
+    base = re.sub(r"[^a-zA-Z0-9_-]", "-", (raw or "").strip().lower())
+    base = re.sub(r"-+", "-", base).strip("-_")
+    if not base:
+        base = f"set-{int(time.time())}"
+    candidate = base
+    n = 2
+    while candidate in existing_ids:
+        candidate = f"{base}-{n}"
+        n += 1
+    return candidate
+
+
+def existing_problem_ids() -> set[str]:
+    return {
+        p.name
+        for p in DATA_DIR.iterdir()
+        if p.is_dir() and not p.name.startswith(("_", "."))
+    }
+
+
+def build_problem_summary(p_dir: Path) -> dict:
+    meta_file = p_dir / "meta.txt"
+    title = meta_file.read_text(encoding="utf-8").strip() if meta_file.exists() else p_dir.name
+    tests_dir = p_dir / "tests"
+    in_files = list(tests_dir.glob("*.in")) if tests_dir.exists() else []
+    images = list_problem_images(p_dir.name, p_dir)
+    pdfs = list_problem_pdfs(p_dir.name, p_dir)
+    return {
+        "id": p_dir.name,
+        "title": title,
+        "test_count": len(in_files),
+        "image_count": len(images),
+        "pdf_count": len(pdfs),
+    }
+
+
+def is_problemset_unlocked(ps: dict, token: Optional[str]) -> bool:
+    if not ps.get("password_hash"):
+        return True
+    if not token:
+        return False
+    return token in UNLOCK_TOKENS.get(ps["id"], set())
+
+
+def serialize_problemset(
+    ps: dict,
+    valid_problem_ids: set[str],
+    include_problem_ids: bool = False,
+) -> dict:
+    ps_problem_ids = [pid for pid in ps.get("problem_ids", []) if pid in valid_problem_ids]
+    has_password = bool(ps.get("password_hash"))
+    data = {
+        "id": ps["id"],
+        "title": ps.get("title", ps["id"]),
+        "date_time": ps.get("date_time", ""),
+        "end_time": ps.get("end_time", ""),
+        "tags": ps.get("tags", []),
+        "status": ps.get("status", "not_yet"),
+        "has_password": has_password,
+        "problem_count": len(ps_problem_ids),
+        "created_at": ps.get("created_at", 0),
+    }
+    if include_problem_ids or not has_password:
+        data["problem_ids"] = ps_problem_ids
+    return data
+
+
+def normalize_problem_ids(raw_ids: Optional[List[str]]) -> list[str]:
+    if not raw_ids:
+        return []
+    valid = existing_problem_ids()
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for pid in raw_ids:
+        val = str(pid).strip()
+        if val in valid and val not in seen:
+            seen.add(val)
+            cleaned.append(val)
+    return cleaned
+
+
+class ProblemsetCreate(BaseModel):
+    id: Optional[str] = None
+    title: str
+    date_time: str = ""
+    end_time: str = ""
+    tags: List[str] | str = []
+    status: str = "not_yet"
+    password: Optional[str] = None
+    problem_ids: List[str] = []
+
+
+class ProblemsetUpdate(BaseModel):
+    title: Optional[str] = None
+    date_time: Optional[str] = None
+    end_time: Optional[str] = None
+    tags: Optional[List[str] | str] = None
+    status: Optional[str] = None
+    password: Optional[str] = None
+    clear_password: bool = False
+    problem_ids: Optional[List[str]] = None
+
+
+class ProblemsetUnlock(BaseModel):
+    password: str
+
+
+def natural_key(text: str):
+    return [int(c) if c.isdigit() else c.lower() for c in re.split(r"(\d+)", text)]
+
+
+def safe_filename(name: str, fallback: str = "file", allowed_exts: set[str] | None = None) -> str:
+    allowed = allowed_exts or ALLOWED_ASSET_EXTS
+    name = Path(name or fallback).name
+    stem = re.sub(r"[^a-zA-Z0-9._-]", "_", Path(name).stem).strip("._") or fallback
+    suffix = Path(name).suffix.lower()
+    if suffix not in allowed:
+        suffix = ""
+    return f"{stem}{suffix}"
+
+
+def list_problem_images(problem_id: str, p_dir: Path) -> list[dict]:
+    assets_dir = p_dir / "assets"
+    if not assets_dir.exists():
+        return []
+    items = []
+    for f in sorted(assets_dir.iterdir(), key=lambda p: natural_key(p.name)):
+        if f.is_file() and f.suffix.lower() in ALLOWED_IMAGE_EXTS:
+            items.append({
+                "name": f.name,
+                "url": f"/api/problems/{problem_id}/assets/{f.name}",
+            })
+    return items
+
+
+def list_problem_pdfs(problem_id: str, p_dir: Path) -> list[dict]:
+    assets_dir = p_dir / "assets"
+    if not assets_dir.exists():
+        return []
+    items = []
+    for f in sorted(assets_dir.iterdir(), key=lambda p: natural_key(p.name)):
+        if f.is_file() and f.suffix.lower() in ALLOWED_PDF_EXTS:
+            items.append({
+                "name": f.name,
+                "url": f"/api/problems/{problem_id}/assets/{f.name}",
+            })
+    return items
+
+
+def normalize_output(text: str) -> str:
+    # Chuẩn hóa giống CSES: bỏ khoảng trắng thừa cuối mỗi dòng và dòng trống cuối tệp
+    lines = [line.rstrip() for line in text.replace("\r\n", "\n").split("\n")]
+    while lines and lines[-1] == "":
+        lines.pop()
+    return "\n".join(lines)
+
+
+class Submission(BaseModel):
+    problem_id: str
+    language: str  # cpp | c | python
+    code: str
+    time_limit: float = 1.0  # giây
+
+
+def save_submission(problem_id: str, sub: Submission, result: dict) -> dict:
+    p_dir = DATA_DIR / problem_id
+    subs_dir = p_dir / "submissions"
+    subs_dir.mkdir(parents=True, exist_ok=True)
+    ts = int(time.time() * 1000)
+    sid = f"{ts}"
+    entry = {
+        "id": sid,
+        "problem_id": problem_id,
+        "language": sub.language,
+        "time_limit": sub.time_limit,
+        "code": sub.code,
+        "overall": result.get("overall"),
+        "compile_error": result.get("compile_error"),
+        "results": result.get("results", []),
+        "created_at": ts,
+    }
+    (subs_dir / f"{sid}.json").write_text(json.dumps(entry, ensure_ascii=False), encoding="utf-8")
+    return entry
+
+
+def load_submissions(problem_id: str) -> list[dict]:
+    p_dir = DATA_DIR / problem_id
+    subs_dir = p_dir / "submissions"
+    if not subs_dir.exists():
+        return []
+    items = []
+    for f in sorted(subs_dir.glob("*.json"), key=lambda x: x.name, reverse=True):
+        try:
+            data = json.loads(f.read_text(encoding="utf-8"))
+            items.append({
+                "id": data.get("id", f.stem),
+                "problem_id": problem_id,
+                "language": data.get("language"),
+                "time_limit": data.get("time_limit"),
+                "overall": data.get("overall"),
+                "created_at": data.get("created_at"),
+                "code_preview": "\n".join((data.get("code") or "").splitlines()[:10])[:600],
+            })
+        except Exception:
+            continue
+    return items
+
+
+@app.get("/", response_class=HTMLResponse)
+async def home(request: Request):
+    index_file = UI_DIST / "index.html"
+    if index_file.exists():
+        return FileResponse(index_file)
+    return templates.TemplateResponse("index.html", {"request": request})
+
+
+@app.get("/api/problemsets")
+async def list_problemsets():
+    items = load_problemsets()
+    valid = existing_problem_ids()
+    return [serialize_problemset(ps, valid, include_problem_ids=False) for ps in items]
+
+
+@app.get("/api/problemsets/manage")
+async def list_problemsets_manage():
+    items = load_problemsets()
+    valid = existing_problem_ids()
+    return [serialize_problemset(ps, valid, include_problem_ids=True) for ps in items]
+
+
+@app.get("/api/problemsets/unassigned")
+async def list_unassigned_problems():
+    items = load_problemsets()
+    assigned: set[str] = set()
+    for ps in items:
+        for pid in ps.get("problem_ids", []):
+            assigned.add(pid)
+    problems = []
+    for p_dir in sorted(DATA_DIR.iterdir(), key=lambda p: natural_key(p.name)):
+        if p_dir.is_dir() and not p_dir.name.startswith(("_", ".")) and p_dir.name not in assigned:
+            problems.append(build_problem_summary(p_dir))
+    return problems
+
+
+@app.post("/api/problemsets")
+async def create_problemset(payload: ProblemsetCreate):
+    title = payload.title.strip()
+    if not title:
+        raise HTTPException(status_code=400, detail="Title không được để trống.")
+    status = payload.status.strip() if payload.status else "not_yet"
+    if status not in ALLOWED_PROBLEMSET_STATUSES:
+        raise HTTPException(status_code=400, detail="Status không hợp lệ.")
+
+    items = load_problemsets()
+    existing_ids = {ps["id"] for ps in items}
+    ps_id = slugify_problemset_id(payload.id or title, existing_ids)
+
+    password_hash = ""
+    password_salt = ""
+    if payload.password and payload.password.strip():
+        password_hash, password_salt = hash_password(payload.password)
+
+    entry = {
+        "id": ps_id,
+        "title": title,
+        "date_time": (payload.date_time or "").strip(),
+        "end_time": (payload.end_time or "").strip(),
+        "tags": normalize_tags(payload.tags),
+        "status": status,
+        "password_hash": password_hash,
+        "password_salt": password_salt,
+        "problem_ids": normalize_problem_ids(payload.problem_ids),
+        "created_at": int(time.time() * 1000),
+    }
+    items.insert(0, entry)
+    save_problemsets(items)
+    valid = existing_problem_ids()
+    return serialize_problemset(entry, valid, include_problem_ids=True)
+
+
+@app.get("/api/problemsets/{ps_id}")
+async def get_problemset(ps_id: str, x_access_token: Optional[str] = Header(default=None)):
+    items = load_problemsets()
+    ps = next((item for item in items if item["id"] == ps_id), None)
+    if not ps:
+        raise HTTPException(status_code=404, detail="Không tìm thấy problemset.")
+
+    valid = existing_problem_ids()
+    unlocked = is_problemset_unlocked(ps, x_access_token)
+    data = serialize_problemset(ps, valid, include_problem_ids=unlocked)
+    data["locked"] = not unlocked
+    if unlocked:
+        ps_problems = []
+        for pid in ps.get("problem_ids", []):
+            p_dir = DATA_DIR / pid
+            if p_dir.is_dir() and not pid.startswith(("_", ".")):
+                ps_problems.append(build_problem_summary(p_dir))
+        data["problems"] = ps_problems
+    else:
+        data["problems"] = []
+    return data
+
+
+@app.post("/api/problemsets/{ps_id}/unlock")
+async def unlock_problemset(ps_id: str, payload: ProblemsetUnlock):
+    items = load_problemsets()
+    ps = next((item for item in items if item["id"] == ps_id), None)
+    if not ps:
+        raise HTTPException(status_code=404, detail="Không tìm thấy problemset.")
+
+    if not ps.get("password_hash"):
+        valid = existing_problem_ids()
+        data = serialize_problemset(ps, valid, include_problem_ids=True)
+        return {"ok": True, "token": "", "problemset": data}
+
+    if not verify_password(payload.password, ps.get("password_hash", ""), ps.get("password_salt", "")):
+        raise HTTPException(status_code=403, detail="Mật khẩu không đúng.")
+
+    token = secrets.token_urlsafe(24)
+    UNLOCK_TOKENS.setdefault(ps_id, set()).add(token)
+    valid = existing_problem_ids()
+    data = serialize_problemset(ps, valid, include_problem_ids=True)
+    return {"ok": True, "token": token, "problemset": data}
+
+
+@app.put("/api/problemsets/{ps_id}")
+async def update_problemset(ps_id: str, payload: ProblemsetUpdate):
+    items = load_problemsets()
+    idx = next((i for i, item in enumerate(items) if item["id"] == ps_id), None)
+    if idx is None:
+        raise HTTPException(status_code=404, detail="Không tìm thấy problemset.")
+
+    ps = items[idx]
+    if payload.title is not None:
+        title = payload.title.strip()
+        if not title:
+            raise HTTPException(status_code=400, detail="Title không được để trống.")
+        ps["title"] = title
+    if payload.date_time is not None:
+        ps["date_time"] = payload.date_time.strip()
+    if payload.end_time is not None:
+        ps["end_time"] = payload.end_time.strip()
+    if payload.tags is not None:
+        ps["tags"] = normalize_tags(payload.tags)
+    if payload.status is not None:
+        status = payload.status.strip()
+        if status not in ALLOWED_PROBLEMSET_STATUSES:
+            raise HTTPException(status_code=400, detail="Status không hợp lệ.")
+        ps["status"] = status
+    if payload.problem_ids is not None:
+        ps["problem_ids"] = normalize_problem_ids(payload.problem_ids)
+
+    if payload.clear_password:
+        ps["password_hash"] = ""
+        ps["password_salt"] = ""
+        UNLOCK_TOKENS.pop(ps_id, None)
+    elif payload.password is not None and payload.password.strip():
+        pw_hash, pw_salt = hash_password(payload.password)
+        ps["password_hash"] = pw_hash
+        ps["password_salt"] = pw_salt
+        UNLOCK_TOKENS.pop(ps_id, None)
+
+    items[idx] = ps
+    save_problemsets(items)
+    valid = existing_problem_ids()
+    return serialize_problemset(ps, valid, include_problem_ids=True)
+
+
+@app.delete("/api/problemsets/{ps_id}")
+async def delete_problemset(ps_id: str):
+    items = load_problemsets()
+    remaining = [item for item in items if item["id"] != ps_id]
+    if len(remaining) == len(items):
+        raise HTTPException(status_code=404, detail="Không tìm thấy problemset.")
+    save_problemsets(remaining)
+    UNLOCK_TOKENS.pop(ps_id, None)
+    return {"ok": True, "id": ps_id}
+
+
+@app.get("/api/problems")
+async def list_problems():
+    problems = []
+    for p_dir in sorted(DATA_DIR.iterdir(), key=lambda p: natural_key(p.name)):
+        if p_dir.is_dir() and not p_dir.name.startswith(("_", ".")):
+            problems.append(build_problem_summary(p_dir))
+    return problems
+
+
+@app.post("/api/problems")
+async def create_problem(
+    problem_id: str = Form(...),
+    title: str = Form(...),
+    statement: str = Form(""),
+    problemset_id: str = Form(""),
+    zip_file: UploadFile = File(...),
+    images: List[UploadFile] = File(default=[]),
+    pdf_files: List[UploadFile] = File(default=[]),
+):
+    safe_id = re.sub(r"[^a-zA-Z0-9_-]", "_", problem_id.strip())
+    if not safe_id:
+        raise HTTPException(status_code=400, detail="Problem ID không hợp lệ.")
+
+    p_dir = DATA_DIR / safe_id
+    tests_dir = p_dir / "tests"
+    if p_dir.exists():
+        shutil.rmtree(p_dir)
+    tests_dir.mkdir(parents=True)
+
+    (p_dir / "meta.txt").write_text(title.strip(), encoding="utf-8")
+    (p_dir / "statement.txt").write_text(statement.strip(), encoding="utf-8")
+
+    # Lưu ảnh/PDF đính kèm (tùy chọn)
+    saved_images = []
+    saved_pdfs = []
+    assets_dir = p_dir / "assets"
+    assets_dir.mkdir(exist_ok=True)
+    for idx, img in enumerate(images, start=1):
+        if not img or not img.filename:
+            continue
+        suffix = Path(img.filename).suffix.lower()
+        content_type = (img.content_type or "").lower()
+        if suffix not in ALLOWED_IMAGE_EXTS and content_type not in ALLOWED_IMAGE_TYPES:
+            shutil.rmtree(p_dir, ignore_errors=True)
+            raise HTTPException(status_code=400, detail=f"File ảnh không hợp lệ: {img.filename}")
+        data = await img.read()
+        if len(data) > 10 * 1024 * 1024:
+            shutil.rmtree(p_dir, ignore_errors=True)
+            raise HTTPException(status_code=400, detail=f"Ảnh quá lớn (tối đa 10MB): {img.filename}")
+        name = safe_filename(img.filename, fallback="image", allowed_exts=ALLOWED_IMAGE_EXTS)
+        if not Path(name).suffix:
+            ext_map = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp", "image/bmp": ".bmp", "image/svg+xml": ".svg"}
+            name = name + ext_map.get(content_type, ".png")
+        target = assets_dir / name
+        if target.exists():
+            target = assets_dir / f"{Path(name).stem}_{idx}{Path(name).suffix}"
+        target.write_bytes(data)
+        saved_images.append(target.name)
+
+    for idx, pdf in enumerate(pdf_files, start=1):
+        if not pdf or not pdf.filename:
+            continue
+        suffix = Path(pdf.filename).suffix.lower()
+        content_type = (pdf.content_type or "").lower()
+        if suffix not in ALLOWED_PDF_EXTS and content_type not in ALLOWED_PDF_TYPES:
+            shutil.rmtree(p_dir, ignore_errors=True)
+            raise HTTPException(status_code=400, detail=f"File PDF không hợp lệ: {pdf.filename}")
+        data = await pdf.read()
+        if len(data) > 20 * 1024 * 1024:
+            shutil.rmtree(p_dir, ignore_errors=True)
+            raise HTTPException(status_code=400, detail=f"PDF quá lớn (tối đa 20MB): {pdf.filename}")
+        name = safe_filename(pdf.filename, fallback="document", allowed_exts=ALLOWED_PDF_EXTS)
+        if not Path(name).suffix:
+            name = name + ".pdf"
+        target = assets_dir / name
+        if target.exists():
+            target = assets_dir / f"{Path(name).stem}_{idx}{Path(name).suffix}"
+        target.write_bytes(data)
+        saved_pdfs.append(target.name)
+
+    zip_path = p_dir / "tests.zip"
+    with zip_path.open("wb") as f:
+        f.write(await zip_file.read())
+
+    # Giải nén và gom các file .in / .out về tests_dir
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            for member in zf.infolist():
+                if member.is_dir():
+                    continue
+                filename = Path(member.filename).name
+                if filename.startswith(".") or "__MACOSX" in member.filename:
+                    continue
+                if filename.endswith(".in") or filename.endswith(".out"):
+                    target = tests_dir / filename
+                    with zf.open(member) as src, target.open("wb") as dst:
+                        shutil.copyfileobj(src, dst)
+    except zipfile.BadZipFile:
+        shutil.rmtree(p_dir)
+        raise HTTPException(status_code=400, detail="Tệp tải lên không phải định dạng ZIP hợp lệ.")
+    finally:
+        if zip_path.exists():
+            zip_path.unlink()
+
+    in_stems = {f.stem for f in tests_dir.glob("*.in")}
+    out_stems = {f.stem for f in tests_dir.glob("*.out")}
+    valid_pairs = sorted(in_stems & out_stems, key=natural_key)
+
+    if not valid_pairs:
+        shutil.rmtree(p_dir)
+        raise HTTPException(
+            status_code=400,
+            detail="Không tìm thấy cặp tệp .in và .out trùng tên nào trong file ZIP.",
+        )
+
+    ps_id = problemset_id.strip()
+    if ps_id:
+        items = load_problemsets()
+        for ps in items:
+            if ps["id"] == ps_id:
+                if safe_id not in ps.get("problem_ids", []):
+                    ps.setdefault("problem_ids", []).append(safe_id)
+                save_problemsets(items)
+                break
+
+    return {
+        "id": safe_id,
+        "title": title.strip(),
+        "test_count": len(valid_pairs),
+        "image_count": len(saved_images),
+        "pdf_count": len(saved_pdfs),
+        "images": [
+            {"name": name, "url": f"/api/problems/{safe_id}/assets/{name}"}
+            for name in saved_images
+        ],
+        "pdfs": [
+            {"name": name, "url": f"/api/problems/{safe_id}/assets/{name}"}
+            for name in saved_pdfs
+        ],
+    }
+
+
+@app.post("/api/problems/bulk-import")
+async def bulk_import_problems(
+    bundle_zip: UploadFile = File(...),
+    problemset_id: str = Form(""),
+    create_problemset_title: str = Form(""),
+    overwrite: bool = Form(True),
+    preserve_submissions: bool = Form(True),
+):
+    if not bundle_zip or not bundle_zip.filename:
+        raise HTTPException(status_code=400, detail="Vui lòng chọn file ZIP.")
+    if Path(bundle_zip.filename).suffix.lower() != ".zip":
+        raise HTTPException(status_code=400, detail="File tải lên phải có định dạng .zip.")
+
+    max_upload_bytes = BULK_MAX_UPLOAD_MB * 1024 * 1024
+    raw_bytes = await bundle_zip.read()
+    if len(raw_bytes) > max_upload_bytes:
+        raise HTTPException(
+            status_code=400,
+            detail=f"File ZIP quá lớn (tối đa {BULK_MAX_UPLOAD_MB}MB).",
+        )
+
+    imported: list[dict] = []
+    skipped: list[dict] = []
+    failed: list[dict] = []
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_root = Path(tmpdir)
+        bundle_path = tmp_root / "bundle.zip"
+        bundle_path.write_bytes(raw_bytes)
+        extract_root = tmp_root / "extracted"
+
+        try:
+            with zipfile.ZipFile(bundle_path, "r") as zf:
+                safe_extract_zip(zf, extract_root, flatten=False)
+        except zipfile.BadZipFile:
+            raise HTTPException(status_code=400, detail="File tải lên không phải ZIP hợp lệ.")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+        problem_dirs = discover_problem_dirs(extract_root)
+        if not problem_dirs:
+            raise HTTPException(
+                status_code=400,
+                detail="Không tìm thấy thư mục bài tập nào trong file ZIP.",
+            )
+
+        for folder in problem_dirs:
+            folder_name = folder.name
+            safe_id = re.sub(r"[^a-zA-Z0-9_-]", "_", folder_name.strip()).lstrip("_")
+            if not safe_id:
+                skipped.append({"folder": folder_name, "reason": "Invalid problem ID"})
+                continue
+
+            p_dir = DATA_DIR / safe_id
+            existed = p_dir.exists()
+            if existed and not overwrite:
+                skipped.append({"folder": folder_name, "reason": "Problem already exists"})
+                continue
+
+            try:
+                staging_tests = tmp_root / f"stage_{safe_id}_tests"
+                staging_assets = tmp_root / f"stage_{safe_id}_assets"
+                staging_tests.mkdir(parents=True, exist_ok=True)
+                staging_assets.mkdir(parents=True, exist_ok=True)
+
+                # Collect files inside problem folder (including assets/ and tests/ subfolders)
+                all_files = sorted(
+                    [
+                        f
+                        for f in folder.rglob("*")
+                        if f.is_file() and not _is_hidden_or_macosx(f.relative_to(folder).parts)
+                    ],
+                    key=lambda p: natural_key(str(p.relative_to(folder))),
+                )
+
+                pdf_sources: list[Path] = []
+                image_sources: list[Path] = []
+                nested_zips: list[Path] = []
+                loose_tests: list[Path] = []
+
+                for f in all_files:
+                    suffix = f.suffix.lower()
+                    if suffix == ".zip":
+                        nested_zips.append(f)
+                    elif suffix in {".in", ".out"}:
+                        loose_tests.append(f)
+                    elif suffix in ALLOWED_PDF_EXTS:
+                        pdf_sources.append(f)
+                    elif suffix in ALLOWED_IMAGE_EXTS:
+                        image_sources.append(f)
+
+                # Extract nested test zips safely
+                for nz in nested_zips:
+                    with zipfile.ZipFile(nz, "r") as nzf:
+                        safe_extract_zip(
+                            nzf,
+                            staging_tests,
+                            allowed_exts={".in", ".out"},
+                            flatten=True,
+                        )
+
+                # Copy loose .in / .out files
+                for tf in loose_tests:
+                    shutil.copy2(tf, staging_tests / tf.name)
+
+                in_stems = {f.stem for f in staging_tests.glob("*.in")}
+                out_stems = {f.stem for f in staging_tests.glob("*.out")}
+                valid_pairs = sorted(in_stems & out_stems, key=natural_key)
+                if not valid_pairs:
+                    skipped.append({
+                        "folder": folder_name,
+                        "reason": "No valid .in/.out pair found",
+                    })
+                    continue
+
+                # Copy validated PDFs and images to staging_assets
+                saved_pdfs: list[str] = []
+                saved_images: list[str] = []
+                used_asset_names: set[str] = set()
+
+                for idx, img in enumerate(image_sources, start=1):
+                    if img.stat().st_size > 10 * 1024 * 1024:
+                        raise ValueError(f"Image too large (>10MB): {img.name}")
+                    name = safe_filename(img.name, fallback="image", allowed_exts=ALLOWED_IMAGE_EXTS)
+                    candidate = name
+                    n = idx
+                    while candidate in used_asset_names:
+                        candidate = f"{Path(name).stem}_{n}{Path(name).suffix}"
+                        n += 1
+                    used_asset_names.add(candidate)
+                    shutil.copy2(img, staging_assets / candidate)
+                    saved_images.append(candidate)
+
+                for idx, pdf in enumerate(pdf_sources, start=1):
+                    if pdf.stat().st_size > 20 * 1024 * 1024:
+                        raise ValueError(f"PDF too large (>20MB): {pdf.name}")
+                    name = safe_filename(pdf.name, fallback="document", allowed_exts=ALLOWED_PDF_EXTS)
+                    candidate = name
+                    n = idx
+                    while candidate in used_asset_names:
+                        candidate = f"{Path(name).stem}_{n}{Path(name).suffix}"
+                        n += 1
+                    used_asset_names.add(candidate)
+                    shutil.copy2(pdf, staging_assets / candidate)
+                    saved_pdfs.append(candidate)
+
+                title = derive_problem_title(folder, pdf_sources)
+                stmt_file = folder / "statement.txt"
+                statement = (
+                    stmt_file.read_text(encoding="utf-8", errors="replace").strip()
+                    if stmt_file.is_file()
+                    else ""
+                )
+
+                # Write into DATA_DIR/<safe_id> while preserving submissions/ if requested
+                p_dir.mkdir(parents=True, exist_ok=True)
+                if existed and not preserve_submissions:
+                    subs_dir = p_dir / "submissions"
+                    if subs_dir.exists():
+                        shutil.rmtree(subs_dir)
+
+                target_tests = p_dir / "tests"
+                if target_tests.exists():
+                    shutil.rmtree(target_tests)
+                shutil.copytree(staging_tests, target_tests)
+
+                target_assets = p_dir / "assets"
+                if target_assets.exists():
+                    shutil.rmtree(target_assets)
+                target_assets.mkdir(parents=True, exist_ok=True)
+                for asset_file in staging_assets.iterdir():
+                    if asset_file.is_file():
+                        shutil.copy2(asset_file, target_assets / asset_file.name)
+
+                (p_dir / "meta.txt").write_text(title, encoding="utf-8")
+                (p_dir / "statement.txt").write_text(statement, encoding="utf-8")
+
+                imported.append({
+                    "id": safe_id,
+                    "title": title,
+                    "test_count": len(valid_pairs),
+                    "image_count": len(saved_images),
+                    "pdf_count": len(saved_pdfs),
+                    "overwritten": existed,
+                })
+            except zipfile.BadZipFile:
+                failed.append({"folder": folder_name, "reason": "Corrupt nested zip file"})
+            except Exception as exc:
+                failed.append({"folder": folder_name, "reason": str(exc)})
+
+    assigned_ps_id: Optional[str] = None
+    assigned_ps_title: Optional[str] = None
+    imported_ids = [item["id"] for item in imported]
+
+    if imported_ids:
+        new_ps_title = create_problemset_title.strip()
+        target_ps_id = problemset_id.strip()
+        items = load_problemsets()
+        if new_ps_title:
+            existing_ids = {ps["id"] for ps in items}
+            ps_id = slugify_problemset_id(new_ps_title, existing_ids)
+            entry = {
+                "id": ps_id,
+                "title": new_ps_title,
+                "date_time": "",
+                "end_time": "",
+                "tags": [],
+                "status": "not_yet",
+                "password_hash": "",
+                "password_salt": "",
+                "problem_ids": imported_ids,
+                "created_at": int(time.time() * 1000),
+            }
+            items.insert(0, entry)
+            save_problemsets(items)
+            assigned_ps_id = ps_id
+            assigned_ps_title = new_ps_title
+        elif target_ps_id:
+            for ps in items:
+                if ps["id"] == target_ps_id:
+                    current_ids = ps.setdefault("problem_ids", [])
+                    for pid in imported_ids:
+                        if pid not in current_ids:
+                            current_ids.append(pid)
+                    save_problemsets(items)
+                    assigned_ps_id = ps["id"]
+                    assigned_ps_title = ps.get("title", ps["id"])
+                    break
+
+    return {
+        "imported": imported,
+        "skipped": skipped,
+        "failed": failed,
+        "problemset_id": assigned_ps_id,
+        "problemset_title": assigned_ps_title,
+    }
+
+
+@app.get("/api/problems/{problem_id}")
+async def get_problem(problem_id: str):
+    p_dir = DATA_DIR / problem_id
+    if not p_dir.exists():
+        raise HTTPException(status_code=404, detail="Không tìm thấy bài tập.")
+
+    title = (p_dir / "meta.txt").read_text(encoding="utf-8")
+    statement = (p_dir / "statement.txt").read_text(encoding="utf-8")
+    tests_dir = p_dir / "tests"
+    stems = sorted(
+        {f.stem for f in tests_dir.glob("*.in")} & {f.stem for f in tests_dir.glob("*.out")},
+        key=natural_key,
+    )
+
+    sample = None
+    if stems:
+        first = stems[0]
+        sample = {
+            "name": first,
+            "input": (tests_dir / f"{first}.in").read_text(encoding="utf-8", errors="replace")[:2000],
+            "output": (tests_dir / f"{first}.out").read_text(encoding="utf-8", errors="replace")[:2000],
+        }
+
+    return {
+        "id": problem_id,
+        "title": title,
+        "statement": statement,
+        "test_count": len(stems),
+        "sample": sample,
+        "images": list_problem_images(problem_id, p_dir),
+        "pdfs": list_problem_pdfs(problem_id, p_dir),
+    }
+
+
+@app.post("/api/problems/{problem_id}/tests")
+async def upload_problem_tests(
+    problem_id: str,
+    zip_file: Optional[UploadFile] = File(None),
+    test_files: List[UploadFile] = File(default=[]),
+    replace: bool = Form(False),
+):
+    p_dir = DATA_DIR / problem_id
+    if not p_dir.exists():
+        raise HTTPException(status_code=404, detail="Không tìm thấy bài tập.")
+
+    tests_dir = p_dir / "tests"
+    tests_dir.mkdir(exist_ok=True)
+    if replace:
+        for f in list(tests_dir.glob("*.in")) + list(tests_dir.glob("*.out")):
+            f.unlink()
+
+    if zip_file and zip_file.filename:
+        if Path(zip_file.filename).suffix.lower() != ".zip":
+            raise HTTPException(status_code=400, detail="File test phải là .zip.")
+        zip_path = p_dir / "tests_upload.zip"
+        zip_path.write_bytes(await zip_file.read())
+        try:
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                for member in zf.infolist():
+                    if member.is_dir():
+                        continue
+                    filename = Path(member.filename).name
+                    if filename.startswith(".") or "__MACOSX" in member.filename:
+                        continue
+                    if filename.endswith(".in") or filename.endswith(".out"):
+                        with zf.open(member) as src, (tests_dir / filename).open("wb") as dst:
+                            shutil.copyfileobj(src, dst)
+        except zipfile.BadZipFile:
+            raise HTTPException(status_code=400, detail="ZIP test không hợp lệ.")
+        finally:
+            if zip_path.exists():
+                zip_path.unlink()
+
+    for f in test_files:
+        if not f or not f.filename:
+            continue
+        name = Path(f.filename).name
+        if not (name.endswith(".in") or name.endswith(".out")):
+            raise HTTPException(status_code=400, detail=f"File test không hợp lệ: {name}")
+        (tests_dir / name).write_bytes(await f.read())
+
+    stems = sorted(
+        {f.stem for f in tests_dir.glob("*.in")} & {f.stem for f in tests_dir.glob("*.out")},
+        key=natural_key,
+    )
+    if not stems:
+        raise HTTPException(
+            status_code=400,
+            detail="Không tìm thấy cặp tệp .in và .out trùng tên nào.",
+        )
+
+    return {
+        "problem_id": problem_id,
+        "test_count": len(stems),
+        "tests": stems,
+    }
+
+
+@app.put("/api/problems/{problem_id}")
+async def update_problem(
+    problem_id: str,
+    title: str = Form(...),
+    statement: str = Form(""),
+):
+    p_dir = DATA_DIR / problem_id
+    if not p_dir.exists():
+        raise HTTPException(status_code=404, detail="Không tìm thấy bài tập.")
+    (p_dir / "meta.txt").write_text(title.strip(), encoding="utf-8")
+    (p_dir / "statement.txt").write_text(statement.strip(), encoding="utf-8")
+    return {
+        "id": problem_id,
+        "title": title.strip(),
+        "statement": statement.strip(),
+    }
+
+
+@app.get("/api/problems/{problem_id}/assets/{filename}")
+async def get_problem_asset(problem_id: str, filename: str):
+    p_dir = DATA_DIR / problem_id
+    assets_dir = (p_dir / "assets").resolve()
+    if not p_dir.exists() or not assets_dir.exists():
+        raise HTTPException(status_code=404, detail="Không tìm thấy tài nguyên.")
+    safe_name = Path(filename).name
+    target = (assets_dir / safe_name).resolve()
+    if assets_dir not in target.parents and target != assets_dir:
+        raise HTTPException(status_code=404, detail="Không tìm thấy tài nguyên.")
+    if not target.is_file() or target.suffix.lower() not in ALLOWED_ASSET_EXTS:
+        raise HTTPException(status_code=404, detail="Không tìm thấy tài nguyên.")
+    return FileResponse(target)
+
+
+@app.post("/api/problems/{problem_id}/images")
+async def upload_problem_images(problem_id: str, images: List[UploadFile] = File(...)):
+    p_dir = DATA_DIR / problem_id
+    if not p_dir.exists():
+        raise HTTPException(status_code=404, detail="Không tìm thấy bài tập.")
+    assets_dir = p_dir / "assets"
+    assets_dir.mkdir(exist_ok=True)
+
+    saved = []
+    existing = {f.name for f in assets_dir.iterdir() if f.is_file()}
+    for idx, img in enumerate(images, start=1):
+        if not img or not img.filename:
+            continue
+        suffix = Path(img.filename).suffix.lower()
+        content_type = (img.content_type or "").lower()
+        if suffix not in ALLOWED_IMAGE_EXTS and content_type not in ALLOWED_IMAGE_TYPES:
+            raise HTTPException(status_code=400, detail=f"File ảnh không hợp lệ: {img.filename}")
+        data = await img.read()
+        if len(data) > 10 * 1024 * 1024:
+            raise HTTPException(status_code=400, detail=f"Ảnh quá lớn (tối đa 10MB): {img.filename}")
+        name = safe_filename(img.filename, fallback="image", allowed_exts=ALLOWED_IMAGE_EXTS)
+        if not Path(name).suffix:
+            ext_map = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp", "image/bmp": ".bmp", "image/svg+xml": ".svg"}
+            name = name + ext_map.get(content_type, ".png")
+        target = assets_dir / name
+        n = idx
+        while target.name in existing or target.exists():
+            target = assets_dir / f"{Path(name).stem}_{n}{Path(name).suffix}"
+            n += 1
+        target.write_bytes(data)
+        existing.add(target.name)
+        saved.append({"name": target.name, "url": f"/api/problems/{problem_id}/assets/{target.name}"})
+
+    return {"problem_id": problem_id, "uploaded": saved, "images": list_problem_images(problem_id, p_dir)}
+
+
+@app.post("/api/problems/{problem_id}/pdfs")
+async def upload_problem_pdfs(problem_id: str, pdf_files: List[UploadFile] = File(...)):
+    p_dir = DATA_DIR / problem_id
+    if not p_dir.exists():
+        raise HTTPException(status_code=404, detail="Không tìm thấy bài tập.")
+    assets_dir = p_dir / "assets"
+    assets_dir.mkdir(exist_ok=True)
+
+    saved = []
+    existing = {f.name for f in assets_dir.iterdir() if f.is_file()}
+    for idx, pdf in enumerate(pdf_files, start=1):
+        if not pdf or not pdf.filename:
+            continue
+        suffix = Path(pdf.filename).suffix.lower()
+        content_type = (pdf.content_type or "").lower()
+        if suffix not in ALLOWED_PDF_EXTS and content_type not in ALLOWED_PDF_TYPES:
+            raise HTTPException(status_code=400, detail=f"File PDF không hợp lệ: {pdf.filename}")
+        data = await pdf.read()
+        if len(data) > 20 * 1024 * 1024:
+            raise HTTPException(status_code=400, detail=f"PDF quá lớn (tối đa 20MB): {pdf.filename}")
+        name = safe_filename(pdf.filename, fallback="document", allowed_exts=ALLOWED_PDF_EXTS)
+        if not Path(name).suffix:
+            name = name + ".pdf"
+        target = assets_dir / name
+        n = idx
+        while target.name in existing or target.exists():
+            target = assets_dir / f"{Path(name).stem}_{n}{Path(name).suffix}"
+            n += 1
+        target.write_bytes(data)
+        existing.add(target.name)
+        saved.append({"name": target.name, "url": f"/api/problems/{problem_id}/assets/{target.name}"})
+
+    return {"problem_id": problem_id, "uploaded": saved, "pdfs": list_problem_pdfs(problem_id, p_dir)}
+
+
+@app.post("/api/submit")
+async def submit_code(sub: Submission):
+    p_dir = DATA_DIR / sub.problem_id
+    tests_dir = p_dir / "tests"
+    if not tests_dir.exists():
+        raise HTTPException(status_code=404, detail="Bài tập không tồn tại.")
+
+    stems = sorted(
+        {f.stem for f in tests_dir.glob("*.in")} & {f.stem for f in tests_dir.glob("*.out")},
+        key=natural_key,
+    )
+
+    if JUDGE_MODE == "docker":
+        result = judge_in_docker(sub, tests_dir, stems)
+        saved = save_submission(sub.problem_id, sub, result)
+        result["submission_id"] = saved["id"]
+        return result
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        exe_path = tmp / "main"
+
+        # 1. Biên dịch (nếu là C/C++)
+        if sub.language == "cpp":
+            src_path = tmp / "main.cpp"
+            src_path.write_text(sub.code, encoding="utf-8")
+            compile_cmd = ["g++", "-O2", "-std=c++17", "-Wall", str(src_path), "-o", str(exe_path)]
+            run_cmd = [str(exe_path)]
+        elif sub.language == "c":
+            src_path = tmp / "main.c"
+            src_path.write_text(sub.code, encoding="utf-8")
+            compile_cmd = ["gcc", "-O2", "-std=c17", "-Wall", str(src_path), "-o", str(exe_path)]
+            run_cmd = [str(exe_path)]
+        elif sub.language == "python":
+            src_path = tmp / "main.py"
+            src_path.write_text(sub.code, encoding="utf-8")
+            compile_cmd = None
+            run_cmd = ["python3", str(src_path)]
+        else:
+            raise HTTPException(status_code=400, detail="Ngôn ngữ không được hỗ trợ.")
+
+        if compile_cmd:
+            comp = subprocess.run(
+                compile_cmd,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if comp.returncode != 0:
+                result = {
+                    "overall": "CE",
+                    "compile_error": comp.stderr,
+                    "results": [],
+                }
+                saved = save_submission(sub.problem_id, sub, result)
+                result["submission_id"] = saved["id"]
+                return result
+
+        # 2. Chạy từng test case
+        results: List[dict] = []
+        overall = "AC"
+
+        for stem in stems:
+            in_data = (tests_dir / f"{stem}.in").read_text(encoding="utf-8", errors="replace")
+            expected = (tests_dir / f"{stem}.out").read_text(encoding="utf-8", errors="replace")
+
+            start = time.perf_counter()
+            try:
+                proc = subprocess.run(
+                    run_cmd,
+                    input=in_data,
+                    capture_output=True,
+                    text=True,
+                    timeout=sub.time_limit,
+                )
+                elapsed_ms = round((time.perf_counter() - start) * 1000, 1)
+
+                if proc.returncode != 0:
+                    verdict = "RE"
+                    detail = proc.stderr[:500] or f"Exit code: {proc.returncode}"
+                else:
+                    actual_norm = normalize_output(proc.stdout)
+                    expected_norm = normalize_output(expected)
+                    if actual_norm == expected_norm:
+                        verdict = "AC"
+                        detail = ""
+                    else:
+                        verdict = "WA"
+                        detail = (
+                            f"Expected:\n{expected_norm[:300]}\n\n"
+                            f"Got:\n{actual_norm[:300]}"
+                        )
+            except subprocess.TimeoutExpired:
+                elapsed_ms = round(sub.time_limit * 1000, 1)
+                verdict = "TLE"
+                detail = f"Vượt quá {sub.time_limit}s"
+
+            if verdict != "AC" and overall == "AC":
+                overall = verdict
+
+            results.append({
+                "test": stem,
+                "verdict": verdict,
+                "time_ms": elapsed_ms,
+                "detail": detail,
+            })
+
+        result = {
+            "overall": overall,
+            "compile_error": None,
+            "results": results,
+        }
+        saved = save_submission(sub.problem_id, sub, result)
+        result["submission_id"] = saved["id"]
+        return result
+
+@app.get("/api/problems/{problem_id}/submissions")
+async def list_submissions(problem_id: str):
+    p_dir = DATA_DIR / problem_id
+    if not p_dir.exists():
+        raise HTTPException(status_code=404, detail="Không tìm thấy bài tập.")
+    return {"problem_id": problem_id, "submissions": load_submissions(problem_id)}
+
+
+@app.get("/api/problems/{problem_id}/submissions/{submission_id}")
+async def get_submission(problem_id: str, submission_id: str):
+    p_dir = DATA_DIR / problem_id
+    sub_file = p_dir / "submissions" / f"{Path(submission_id).name}.json"
+    if not sub_file.exists():
+        raise HTTPException(status_code=404, detail="Không tìm thấy submission.")
+    data = json.loads(sub_file.read_text(encoding="utf-8"))
+    return data
+
+
+# Serve built React UI (single-process mode) when available.
+if UI_DIST.exists():
+    assets_dir = UI_DIST / "assets"
+    if assets_dir.exists():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+    @app.get("/{full_path:path}", response_class=HTMLResponse)
+    async def spa_fallback(full_path: str, request: Request):
+        # Let unknown /api/* paths return a real 404 JSON from FastAPI.
+        if full_path.startswith("api/") or full_path == "api":
+            raise HTTPException(status_code=404, detail="Not found")
+        target = (UI_DIST / full_path).resolve()
+        if target.is_file() and UI_DIST.resolve() in target.parents:
+            return FileResponse(target)
+        index_file = UI_DIST / "index.html"
+        if index_file.exists():
+            return FileResponse(index_file)
+        raise HTTPException(status_code=404, detail="Not found")

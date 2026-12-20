@@ -1,0 +1,21 @@
+# Minimal isolated sandbox runner image for JUDGE_MODE=docker
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    g++ \
+    gcc \
+    libc6-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /judge
+COPY local-oj/judge_runner.py /judge/judge_runner.py
+RUN chmod 0555 /judge/judge_runner.py
+
+# Run unprivileged by default (app.py also passes --user 65534:65534)
+USER 65534:65534
+WORKDIR /work
+
+CMD ["python3", "/judge/judge_runner.py"]

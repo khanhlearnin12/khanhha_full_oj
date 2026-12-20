@@ -1,0 +1,35 @@
+services:
+  local-oj:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    # Sau khi push lên GHCR/Docker Hub, bạn có thể đổi thành:
+    # image: ghcr.io/<github-username>/local-oj:latest
+    image: local-oj:latest
+    container_name: local-oj
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      # local: chấm trực tiếp trong container local-oj (dễ chạy nhất, 1 container)
+      # docker: tạo container tạm local-oj-runner cô lập mỗi lần submit
+      JUDGE_MODE: ${JUDGE_MODE:-local}
+      RUNNER_IMAGE: ${RUNNER_IMAGE:-local-oj-runner:latest}
+      RUNNER_MEMORY: ${RUNNER_MEMORY:-256m}
+      RUNNER_CPUS: ${RUNNER_CPUS:-1}
+      RUNNER_PIDS: ${RUNNER_PIDS:-64}
+    volumes:
+      # Giữ toàn bộ bài tập, bộ test, ảnh/PDF, submissions & problemsets bền vững
+      - ./local-oj/oj_data:/app/local-oj/oj_data
+      # Bỏ comment dòng dưới nếu muốn bật JUDGE_MODE=docker từ bên trong container app
+      # (chỉ dùng trên homeserver/máy tin cậy; nhớ build thêm local-oj-runner):
+      # - /var/run/docker.sock:/var/run/docker.sock
+
+  # Profile phụ chỉ dùng để build image sandbox runner:
+  #   docker compose --profile sandbox build runner
+  runner:
+    build:
+      context: .
+      dockerfile: Dockerfile.runner
+    image: ${RUNNER_IMAGE:-local-oj-runner:latest}
+    profiles: ["sandbox"]

@@ -1,0 +1,360 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Local OJ — CSES Style</title>
+  <style>
+    :root {
+      --bg: #f8f9fa;
+      --card: #ffffff;
+      --border: #dcdcdc;
+      --text: #222222;
+      --muted: #666666;
+      --accent: #0066cc;
+      --ac: #1e8e3e;
+      --wa: #d93025;
+      --tle: #e37400;
+      --ce: #7b1fa2;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+    header {
+      background: #2c3e50;
+      color: #fff;
+      padding: 12px 24px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    header h1 { margin: 0; font-size: 18px; letter-spacing: 0.5px; }
+    .container {
+      display: grid;
+      grid-template-columns: 320px 1fr;
+      gap: 20px;
+      max-width: 1400px;
+      margin: 20px auto;
+      padding: 0 20px;
+    }
+    .panel {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 16px;
+    }
+    h2, h3 { margin-top: 0; font-size: 16px; }
+    .problem-item {
+      padding: 10px 12px;
+      border-bottom: 1px solid #eee;
+      cursor: pointer;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .problem-item:hover, .problem-item.active {
+      background: #eef5fc;
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .badge-count {
+      font-size: 12px;
+      background: #eee;
+      color: #444;
+      padding: 2px 7px;
+      border-radius: 10px;
+    }
+    input, textarea, select, button {
+      width: 100%;
+      padding: 8px 10px;
+      margin-bottom: 10px;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      font-size: 14px;
+    }
+    button {
+      background: var(--accent);
+      color: #fff;
+      border: none;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:hover { background: #0052a3; }
+    button:disabled { background: #999; cursor: not-allowed; }
+    .toolbar {
+      display: flex;
+      gap: 10px;
+      align-items: center;
+      margin-bottom: 10px;
+    }
+    .toolbar select, .toolbar input { width: auto; margin-bottom: 0; }
+    .toolbar button { width: auto; margin-bottom: 0; margin-left: auto; padding: 8px 20px; }
+    #code-editor {
+      font-family: "JetBrains Mono", "Fira Code", Consolas, monospace;
+      font-size: 14px;
+      line-height: 1.5;
+      height: 360px;
+      background: #1e1e1e;
+      color: #d4d4d4;
+      tab-size: 4;
+      resize: vertical;
+    }
+    .sample-box {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    pre {
+      background: #f4f4f4;
+      border: 1px solid #e0e0e0;
+      padding: 10px;
+      border-radius: 4px;
+      overflow-x: auto;
+      font-size: 13px;
+      margin: 4px 0 0 0;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-top: 12px;
+      font-size: 14px;
+    }
+    th, td {
+      border: 1px solid var(--border);
+      padding: 8px 10px;
+      text-align: left;
+    }
+    th { background: #f2f4f7; }
+    .verdict { font-weight: 700; }
+    .AC { color: var(--ac); }
+    .WA, .RE { color: var(--wa); }
+    .TLE { color: var(--tle); }
+    .CE { color: var(--ce); }
+    .detail-pre {
+      background: #fff8f8;
+      color: #b00020;
+      white-space: pre-wrap;
+      font-size: 12px;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>LOCAL OJ // CSES-STYLE JUDGE</h1>
+    <span>C++17 · C17 · Python 3</span>
+  </header>
+
+  <div class="container">
+    <!-- Cột trái: Danh sách bài & Upload ZIP -->
+    <div>
+      <div class="panel" style="margin-bottom: 16px;">
+        <h3>Danh sách bài tập</h3>
+        <div id="problem-list">Chưa có bài tập nào.</div>
+      </div>
+
+      <div class="panel">
+        <h3>Thêm bài / Upload Test (.zip)</h3>
+        <form id="upload-form">
+          <input type="text" name="problem_id" placeholder="Mã bài (vd: 1068)" required />
+          <input type="text" name="title" placeholder="Tên bài (vd: Weird Algorithm)" required />
+          <textarea name="statement" rows="3" placeholder="Đề bài ngắn gọn (tùy chọn)"></textarea>
+          <input type="file" name="zip_file" accept=".zip" required />
+          <button type="submit">Tải lên bộ test ZIP</button>
+        </form>
+        <div id="upload-status" style="font-size: 13px;"></div>
+      </div>
+    </div>
+
+    <!-- Cột phải: Đề bài + Code Place + Kết quả -->
+    <div class="panel">
+      <div id="problem-view">
+        <h2 id="p-title">Chọn một bài tập bên trái hoặc upload file .zip mới</h2>
+        <p id="p-statement" style="white-space: pre-wrap; color: #333;"></p>
+        <div id="sample-container" class="sample-box" style="display: none;">
+          <div>
+            <strong>Sample Input (<span id="sample-name"></span>.in)</strong>
+            <pre id="sample-in"></pre>
+          </div>
+          <div>
+            <strong>Sample Output (<span id="sample-name-out"></span>.out)</strong>
+            <pre id="sample-out"></pre>
+          </div>
+        </div>
+      </div>
+
+      <hr style="border: 0; border-top: 1px solid #eee; margin: 16px 0;" />
+
+      <h3>Code Place</h3>
+      <div class="toolbar">
+        <label for="lang-select" style="font-size: 14px;">Ngôn ngữ:</label>
+        <select id="lang-select">
+          <option value="cpp">C++17 (g++ -O2)</option>
+          <option value="c">C17 (gcc -O2)</option>
+          <option value="python">Python 3</option>
+        </select>
+        <label for="tl-input" style="font-size: 14px;">Time Limit (s):</label>
+        <input id="tl-input" type="number" step="0.5" min="0.5" max="10" value="1.0" style="width: 75px;" />
+        <button id="submit-btn" onclick="submitCode()">Compile & Submit</button>
+      </div>
+
+      <textarea id="code-editor" spellcheck="false">#include &lt;bits/stdc++.h&gt;
+using namespace std;
+
+int main() {
+    ios::sync_with_stdio(false);
+    cin.tie(nullptr);
+    
+    return 0;
+}</textarea>
+
+      <div id="result-area" style="margin-top: 18px;"></div>
+    </div>
+  </div>
+
+  <script>
+    let currentProblemId = null;
+
+    const templatesByLang = {
+      cpp: `#include <bits/stdc++.h>\nusing namespace std;\n\nint main() {\n    ios::sync_with_stdio(false);\n    cin.tie(nullptr);\n    \n    return 0;\n}`,
+      c: `#include <stdio.h>\n\nint main() {\n    \n    return 0;\n}`,
+      python: `import sys\n\ndef solve():\n    data = sys.stdin.read().split()\n    if not data:\n        return\n\nif __name__ == "__main__":\n    solve()\n`
+    };
+
+    document.getElementById("lang-select").addEventListener("change", (e) => {
+      document.getElementById("code-editor").value = templatesByLang[e.target.value];
+    });
+
+    // Hỗ trợ phím Tab trong textarea
+    document.getElementById("code-editor").addEventListener("keydown", function (e) {
+      if (e.key === "Tab") {
+        e.preventDefault();
+        const start = this.selectionStart;
+        const end = this.selectionEnd;
+        this.value = this.value.substring(0, start) + "    " + this.value.substring(end);
+        this.selectionStart = this.selectionEnd = start + 4;
+      }
+    });
+
+    async function loadProblems() {
+      const res = await fetch("/api/problems");
+      const list = await res.json();
+      const container = document.getElementById("problem-list");
+      if (!list.length) {
+        container.innerHTML = "<span style='color:#666;font-size:13px;'>Chưa có bài tập nào.</span>";
+        return;
+      }
+      container.innerHTML = list.map(p => `
+        <div class="problem-item ${p.id === currentProblemId ? 'active' : ''}" onclick="selectProblem('${p.id}')">
+          <span>${p.id} - ${p.title}</span>
+          <span class="badge-count">${p.test_count} tests</span>
+        </div>
+      `).join("");
+    }
+
+    async function selectProblem(id) {
+      currentProblemId = id;
+      loadProblems();
+      const res = await fetch(`/api/problems/${id}`);
+      const data = await res.json();
+      document.getElementById("p-title").textContent = `${data.id} — ${data.title} (${data.test_count} test cases)`;
+      document.getElementById("p-statement").textContent = data.statement || "Không có mô tả đề bài.";
+      document.getElementById("result-area").innerHTML = "";
+
+      if (data.sample) {
+        document.getElementById("sample-container").style.display = "grid";
+        document.getElementById("sample-name").textContent = data.sample.name;
+        document.getElementById("sample-name-out").textContent = data.sample.name;
+        document.getElementById("sample-in").textContent = data.sample.input;
+        document.getElementById("sample-out").textContent = data.sample.output;
+      } else {
+        document.getElementById("sample-container").style.display = "none";
+      }
+    }
+
+    document.getElementById("upload-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const statusEl = document.getElementById("upload-status");
+      statusEl.textContent = "Đang giải nén và kiểm tra test...";
+      const formData = new FormData(e.target);
+      const res = await fetch("/api/problems", { method: "POST", body: formData });
+      const data = await res.json();
+      if (!res.ok) {
+        statusEl.innerHTML = `<span class="WA">${data.detail}</span>`;
+        return;
+      }
+      statusEl.innerHTML = `<span class="AC">Đã thêm bài ${data.id} (${data.test_count} tests).</span>`;
+      e.target.reset();
+      await selectProblem(data.id);
+    });
+
+    async function submitCode() {
+      if (!currentProblemId) {
+        alert("Vui lòng chọn một bài tập trước khi nộp!");
+        return;
+      }
+      const btn = document.getElementById("submit-btn");
+      const resultArea = document.getElementById("result-area");
+      btn.disabled = true;
+      btn.textContent = "Đang chấm...";
+      resultArea.innerHTML = "<p>Đang biên dịch và chạy test cases...</p>";
+
+      try {
+        const res = await fetch("/api/submit", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            problem_id: currentProblemId,
+            language: document.getElementById("lang-select").value,
+            code: document.getElementById("code-editor").value,
+            time_limit: parseFloat(document.getElementById("tl-input").value) || 1.0
+          })
+        });
+        const data = await res.json();
+
+        if (data.overall === "CE") {
+          resultArea.innerHTML = `
+            <h3>Kết quả: <span class="verdict CE">Compile Error (CE)</span></h3>
+            <pre class="detail-pre">${escapeHtml(data.compile_error)}</pre>
+          `;
+          return;
+        }
+
+        const rows = data.results.map(r => `
+          <tr>
+            <td>Test #${r.test}</td>
+            <td class="verdict ${r.verdict}">${r.verdict}</td>
+            <td>${r.time_ms} ms</td>
+            <td>${r.detail ? `<pre class="detail-pre">${escapeHtml(r.detail)}</pre>` : "OK"}</td>
+          </tr>
+        `).join("");
+
+        resultArea.innerHTML = `
+          <h3>Kết quả tổng: <span class="verdict ${data.overall}">${data.overall}</span></h3>
+          <table>
+            <thead>
+              <tr><th>Test</th><th>Verdict</th><th>Time</th><th>Chi tiết</th></tr>
+            </thead>
+            <tbody>${rows}</tbody>
+          </table>
+        `;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Compile & Submit";
+      }
+    }
+
+    function escapeHtml(str) {
+      return str.replace(/[&<>"']/g, m => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      }[m]));
+    }
+
+    loadProblems();
+  </script>
+</body>
+</html>

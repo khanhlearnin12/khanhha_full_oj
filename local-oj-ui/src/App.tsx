@@ -1,0 +1,2077 @@
+import React, { useEffect, useState } from "react";
+import "./App.css";
+import BackgroundSlideshow from "./BackgroundSlideshow";
+import CodeEditor from "./CodeEditor";
+import CodeViewer from "./CodeViewer";
+import Fireworks from "./Fireworks";
+import Snow from "./Snow";
+import type {
+  BulkImportResponse,
+  Language,
+  ProblemDetail,
+  ProblemSummary,
+  ProblemsetDetail,
+  ProblemsetStatus,
+  ProblemsetSummary,
+  SubmissionDetail,
+  SubmissionSummary,
+  SubmissionResponse,
+} from "./types";
+import { formatDate, getInitialLocale, LOCALE_LABELS, t, type Locale } from "./i18n";
+
+const PROBLEMSET_STATUSES: ProblemsetStatus[] = ["not_yet", "start", "on_going", "end_time"];
+
+function getStatusLabel(locale: Locale, status: ProblemsetStatus): string {
+  switch (status) {
+    case "not_yet":
+      return t(locale, "statusNotYet");
+    case "start":
+      return t(locale, "statusStart");
+    case "on_going":
+      return t(locale, "statusOnGoing");
+    case "end_time":
+      return t(locale, "statusEndTime");
+  }
+}
+
+function formatSchedule(locale: Locale, value: string): string {
+  if (!value) return "";
+  const dt = new Date(value);
+  if (Number.isNaN(dt.getTime())) return value;
+  const dateLocale = locale === "vi" ? "vi-VN" : locale === "zh-TW" ? "zh-TW" : "en-US";
+  return dt.toLocaleString(dateLocale, {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function loadSavedTokens(): Record<string, string> {
+  try {
+    const raw = sessionStorage.getItem("local-oj-ps-tokens");
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+const CODE_TEMPLATES: Record<Language, string> = {
+  cpp: `#include <bits/stdc++.h>
+using namespace std;
+
+int main() {
+    ios::sync_with_stdio(false);
+    cin.tie(nullptr);
+    
+    return 0;
+}`,
+  c: `#include <stdio.h>
+
+int main() {
+    
+    return 0;
+}`,
+  python: `import sys
+
+def solve():
+    data = sys.stdin.read().split()
+    if not data:
+        return
+
+if __name__ == "__main__":
+    solve()
+`,
+};
+
+type Theme = "light" | "dark";
+type ViewMode = "gym" | "management";
+type MgmtTab = "problemsets" | "problems";
+
+function getInitialTheme(): Theme {
+  const saved = localStorage.getItem("local-oj-theme");
+  if (saved === "light" || saved === "dark") return saved;
+  return "dark";
+}
+
+export default function App() {
+  const [theme, setTheme] = useState<Theme>(getInitialTheme);
+  const [locale, setLocale] = useState<Locale>(getInitialLocale);
+  const [snowEnabled, setSnowEnabled] = useState<boolean>(true);
+  const [view, setView] = useState<ViewMode>("gym");
+  const [mgmtTab, setMgmtTab] = useState<MgmtTab>("problemsets");
+  const [showFireworks, setShowFireworks] = useState<boolean>(false);
+
+  // 0. State quản lý Problemsets (Lobby trước khi vào Problems)
+  const [problemsets, setProblemsets] = useState<ProblemsetSummary[]>([]);
+  const [manageProblemsets, setManageProblemsets] = useState<ProblemsetSummary[]>([]);
+  const [unassignedProblems, setUnassignedProblems] = useState<ProblemSummary[]>([]);
+  const [activeProblemset, setActiveProblemset] = useState<ProblemsetDetail | null>(null);
+  const [activeUnassignedMode, setActiveUnassignedMode] = useState<boolean>(false);
+  const [unlockedTokens, setUnlockedTokens] = useState<Record<string, string>>(loadSavedTokens);
+  const [psSearch, setPsSearch] = useState<string>("");
+  const [psStatusFilter, setPsStatusFilter] = useState<"all" | ProblemsetStatus>("all");
+  const [psTagFilter, setPsTagFilter] = useState<string>("");
+  const [passwordModalTarget, setPasswordModalTarget] = useState<ProblemsetSummary | null>(null);
+  const [passwordInput, setPasswordInput] = useState<string>("");
+  const [passwordError, setPasswordError] = useState<string>("");
+  const [unlocking, setUnlocking] = useState<boolean>(false);
+
+  // Form tạo Problemset mới
+  const [newPsId, setNewPsId] = useState<string>("");
+  const [newPsTitle, setNewPsTitle] = useState<string>("");
+  const [newPsDateTime, setNewPsDateTime] = useState<string>("");
+  const [newPsEndTime, setNewPsEndTime] = useState<string>("");
+  const [newPsTags, setNewPsTags] = useState<string>("");
+  const [newPsStatus, setNewPsStatus] = useState<ProblemsetStatus>("not_yet");
+  const [newPsPassword, setNewPsPassword] = useState<string>("");
+  const [newPsProblemIds, setNewPsProblemIds] = useState<string[]>([]);
+  const [psMsg, setPsMsg] = useState<{ text: string; isError: boolean } | null>(null);
+
+  // Chỉnh sửa Problemset đang chọn
+  const [editingPsId, setEditingPsId] = useState<string | null>(null);
+  const [editPsTitle, setEditPsTitle] = useState<string>("");
+  const [editPsDateTime, setEditPsDateTime] = useState<string>("");
+  const [editPsEndTime, setEditPsEndTime] = useState<string>("");
+  const [editPsTags, setEditPsTags] = useState<string>("");
+  const [editPsStatus, setEditPsStatus] = useState<ProblemsetStatus>("not_yet");
+  const [editPsPassword, setEditPsPassword] = useState<string>("");
+  const [editPsClearPassword, setEditPsClearPassword] = useState<boolean>(false);
+  const [editPsProblemIds, setEditPsProblemIds] = useState<string[]>([]);
+  const [editPsMsg, setEditPsMsg] = useState<{ text: string; isError: boolean } | null>(null);
+
+  // 1. State quản lý danh sách & chi tiết bài tập
+  const [problems, setProblems] = useState<ProblemSummary[]>([]);
+  const [selectedProblem, setSelectedProblem] = useState<ProblemDetail | null>(null);
+  const [expandedAssets, setExpandedAssets] = useState<Record<string, boolean>>({});
+
+  // 2. State cho form upload ZIP
+  const [problemId, setProblemId] = useState<string>("");
+  const [title, setTitle] = useState<string>("");
+  const [statement, setStatement] = useState<string>("");
+  const [newProblemProblemsetId, setNewProblemProblemsetId] = useState<string>("");
+  const [bulkZipFile, setBulkZipFile] = useState<File | null>(null);
+  const [bulkProblemsetId, setBulkProblemsetId] = useState<string>("");
+  const [bulkCreatePsTitle, setBulkCreatePsTitle] = useState<string>("");
+  const [bulkOverwrite, setBulkOverwrite] = useState<boolean>(true);
+  const [bulkPreserveSubs, setBulkPreserveSubs] = useState<boolean>(true);
+  const [bulkImporting, setBulkImporting] = useState<boolean>(false);
+  const [bulkError, setBulkError] = useState<string>("");
+  const [bulkResult, setBulkResult] = useState<BulkImportResponse | null>(null);
+  const [zipFile, setZipFile] = useState<File | null>(null);
+  const [imageFiles, setImageFiles] = useState<File[]>([]);
+  const [pdfFiles, setPdfFiles] = useState<File[]>([]);
+  const [uploadMsg, setUploadMsg] = useState<{ text: string; isError: boolean } | null>(null);
+  const [uploadingImages, setUploadingImages] = useState<boolean>(false);
+  const [uploadingPdfs, setUploadingPdfs] = useState<boolean>(false);
+
+  // 3. State cho Code Place & Kết quả chấm
+  const [language, setLanguage] = useState<Language>("cpp");
+  const [timeLimit, setTimeLimit] = useState<number>(1.0);
+  const [code, setCode] = useState<string>(CODE_TEMPLATES.cpp);
+  const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
+  const [result, setResult] = useState<SubmissionResponse | null>(null);
+  const [submissions, setSubmissions] = useState<SubmissionSummary[]>([]);
+  const [selectedSubmissionId, setSelectedSubmissionId] = useState<string | null>(null);
+  const [viewingSubmission, setViewingSubmission] = useState<SubmissionDetail | null>(null);
+  const [viewingSubmissionId, setViewingSubmissionId] = useState<string | null>(null);
+  const [expandedSubmissionCodes, setExpandedSubmissionCodes] = useState<Record<string, boolean>>({});
+  const [submissionCodeCache, setSubmissionCodeCache] = useState<Record<string, SubmissionDetail>>({});
+  const [loadingSubmissionCodeId, setLoadingSubmissionCodeId] = useState<string | null>(null);
+  const [modalCodeVisible, setModalCodeVisible] = useState<boolean>(true);
+  const [editingProblemId, setEditingProblemId] = useState<string | null>(null);
+  const [editTitle, setEditTitle] = useState<string>("");
+  const [editStatement, setEditStatement] = useState<string>("");
+  const [editMsg, setEditMsg] = useState<{ text: string; isError: boolean } | null>(null);
+  const [testFiles, setTestFiles] = useState<File[]>([]);
+  const [replaceTests, setReplaceTests] = useState<boolean>(false);
+  const [uploadingTests, setUploadingTests] = useState<boolean>(false);
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+    localStorage.setItem("local-oj-theme", theme);
+  }, [theme]);
+
+  useEffect(() => {
+    document.documentElement.setAttribute("lang", locale);
+    localStorage.setItem("local-oj-locale", locale);
+  }, [locale]);
+
+  useEffect(() => {
+    if (!showFireworks) return;
+    const t = window.setTimeout(() => setShowFireworks(false), 4500);
+    return () => window.clearTimeout(t);
+  }, [showFireworks]);
+
+  useEffect(() => {
+    try {
+      sessionStorage.setItem("local-oj-ps-tokens", JSON.stringify(unlockedTokens));
+    } catch {
+      // ignore storage errors
+    }
+  }, [unlockedTokens]);
+
+  // Lấy danh sách bài tập & problemsets khi mở trang
+  const fetchProblems = async () => {
+    const res = await fetch("/api/problems");
+    if (res.ok) {
+      const data: ProblemSummary[] = await res.json();
+      setProblems(data);
+    }
+  };
+
+  const fetchProblemsets = async () => {
+    const res = await fetch("/api/problemsets");
+    if (res.ok) {
+      const data: ProblemsetSummary[] = await res.json();
+      setProblemsets(data);
+    }
+  };
+
+  const fetchManageProblemsets = async () => {
+    const res = await fetch("/api/problemsets/manage");
+    if (res.ok) {
+      const data: ProblemsetSummary[] = await res.json();
+      setManageProblemsets(data);
+    }
+  };
+
+  const fetchUnassignedProblems = async () => {
+    const res = await fetch("/api/problemsets/unassigned");
+    if (res.ok) {
+      const data: ProblemSummary[] = await res.json();
+      setUnassignedProblems(data);
+    }
+  };
+
+  const refreshAllData = async () => {
+    await Promise.all([
+      fetchProblems(),
+      fetchProblemsets(),
+      fetchManageProblemsets(),
+      fetchUnassignedProblems(),
+    ]);
+  };
+
+  const fetchSubmissions = async (problemId: string) => {
+    const res = await fetch(`/api/problems/${problemId}/submissions`);
+    if (res.ok) {
+      const data = await res.json();
+      setSubmissions(data.submissions || []);
+    } else {
+      setSubmissions([]);
+    }
+  };
+
+  useEffect(() => {
+    void refreshAllData();
+  }, []);
+
+  const resetActiveProblemState = () => {
+    setSelectedProblem(null);
+    setResult(null);
+    setExpandedAssets({});
+    setShowFireworks(false);
+    setSelectedSubmissionId(null);
+    setViewingSubmission(null);
+    setExpandedSubmissionCodes({});
+    setSubmissionCodeCache({});
+    setSubmissions([]);
+  };
+
+  const handleBackToProblemsets = () => {
+    setActiveProblemset(null);
+    setActiveUnassignedMode(false);
+    resetActiveProblemState();
+  };
+
+  const loadProblemsetWithToken = async (
+    ps: ProblemsetSummary,
+    token?: string,
+  ): Promise<"opened" | "locked" | "error"> => {
+    const headers: Record<string, string> = {};
+    if (token) headers["X-Access-Token"] = token;
+    const res = await fetch(`/api/problemsets/${ps.id}`, { headers });
+    if (!res.ok) return "error";
+    const data: ProblemsetDetail = await res.json();
+    if (data.locked) {
+      return "locked";
+    }
+    setActiveProblemset(data);
+    setActiveUnassignedMode(false);
+    resetActiveProblemState();
+    setView("gym");
+    return "opened";
+  };
+
+  const handleEnterProblemset = async (ps: ProblemsetSummary) => {
+    if (ps.has_password) {
+      const existingToken = unlockedTokens[ps.id];
+      if (!existingToken) {
+        setPasswordModalTarget(ps);
+        setPasswordInput("");
+        setPasswordError("");
+        return;
+      }
+      const outcome = await loadProblemsetWithToken(ps, existingToken);
+      if (outcome === "locked") {
+        setUnlockedTokens((prev) => {
+          const next = { ...prev };
+          delete next[ps.id];
+          return next;
+        });
+        setPasswordModalTarget(ps);
+        setPasswordInput("");
+        setPasswordError("");
+      }
+      return;
+    }
+    await loadProblemsetWithToken(ps);
+  };
+
+  const handleEnterUnassigned = () => {
+    setActiveProblemset(null);
+    setActiveUnassignedMode(true);
+    resetActiveProblemState();
+    setView("gym");
+  };
+
+  const handleLockProblemset = (psId: string) => {
+    setUnlockedTokens((prev) => {
+      const next = { ...prev };
+      delete next[psId];
+      return next;
+    });
+    handleBackToProblemsets();
+  };
+
+  const handleUnlockSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!passwordModalTarget) return;
+    setUnlocking(true);
+    setPasswordError("");
+    try {
+      const res = await fetch(`/api/problemsets/${passwordModalTarget.id}/unlock`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password: passwordInput }),
+      });
+      if (!res.ok) {
+        setPasswordError(t(locale, "wrongPassword"));
+        return;
+      }
+      const data = await res.json();
+      const token: string = data.token || "";
+      const target = passwordModalTarget;
+      if (token) {
+        setUnlockedTokens((prev) => ({ ...prev, [target.id]: token }));
+      }
+      setPasswordModalTarget(null);
+      setPasswordInput("");
+      await loadProblemsetWithToken(target, token);
+    } finally {
+      setUnlocking(false);
+    }
+  };
+
+  const toggleProblemIdInList = (
+    current: string[],
+    id: string,
+    setter: React.Dispatch<React.SetStateAction<string[]>>,
+  ) => {
+    setter(current.includes(id) ? current.filter((x) => x !== id) : [...current, id]);
+  };
+
+  const handleCreateProblemset = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    setPsMsg(null);
+    const res = await fetch("/api/problemsets", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        id: newPsId.trim() || undefined,
+        title: newPsTitle.trim(),
+        date_time: newPsDateTime,
+        end_time: newPsEndTime,
+        tags: newPsTags,
+        status: newPsStatus,
+        password: newPsPassword.trim() || undefined,
+        problem_ids: newPsProblemIds,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setPsMsg({ text: data.detail || t(locale, "problemsetError"), isError: true });
+      return;
+    }
+    setPsMsg({ text: t(locale, "createdProblemset", { title: data.title }), isError: false });
+    setNewPsId("");
+    setNewPsTitle("");
+    setNewPsDateTime("");
+    setNewPsEndTime("");
+    setNewPsTags("");
+    setNewPsStatus("not_yet");
+    setNewPsPassword("");
+    setNewPsProblemIds([]);
+    await refreshAllData();
+    handleSelectProblemsetForEdit(data);
+  };
+
+  const handleSelectProblemsetForEdit = (ps: ProblemsetSummary) => {
+    setEditingPsId(ps.id);
+    setEditPsTitle(ps.title);
+    setEditPsDateTime(ps.date_time || "");
+    setEditPsEndTime(ps.end_time || "");
+    setEditPsTags((ps.tags || []).join(", "));
+    setEditPsStatus(ps.status || "not_yet");
+    setEditPsPassword("");
+    setEditPsClearPassword(false);
+    setEditPsProblemIds(ps.problem_ids ? [...ps.problem_ids] : []);
+    setEditPsMsg(null);
+  };
+
+  const handleUpdateProblemset = async () => {
+    if (!editingPsId) return;
+    setEditPsMsg(null);
+    const res = await fetch(`/api/problemsets/${editingPsId}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        title: editPsTitle.trim(),
+        date_time: editPsDateTime,
+        end_time: editPsEndTime,
+        tags: editPsTags,
+        status: editPsStatus,
+        password: editPsPassword.trim() || undefined,
+        clear_password: editPsClearPassword,
+        problem_ids: editPsProblemIds,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setEditPsMsg({ text: data.detail || t(locale, "problemsetError"), isError: true });
+      return;
+    }
+    // Clear cached unlock token if password changed or cleared
+    if (editPsClearPassword || editPsPassword.trim()) {
+      setUnlockedTokens((prev) => {
+        const next = { ...prev };
+        delete next[editingPsId];
+        return next;
+      });
+      if (activeProblemset?.id === editingPsId) {
+        setActiveProblemset(null);
+      }
+    }
+    setEditPsPassword("");
+    setEditPsClearPassword(false);
+    await refreshAllData();
+    // Keep active problemset sidebar synced if unlocked
+    if (activeProblemset?.id === editingPsId && !editPsClearPassword && !editPsPassword.trim()) {
+      await loadProblemsetWithToken(data, unlockedTokens[editingPsId]);
+    }
+    setEditPsMsg({ text: t(locale, "updatedProblemset", { title: data.title }), isError: false });
+  };
+
+  const handleDeleteProblemset = async (ps: ProblemsetSummary) => {
+    if (!window.confirm(t(locale, "confirmDeleteProblemset", { title: ps.title }))) return;
+    const res = await fetch(`/api/problemsets/${ps.id}`, { method: "DELETE" });
+    if (!res.ok) {
+      setEditPsMsg({ text: t(locale, "problemsetError"), isError: true });
+      return;
+    }
+    setEditPsMsg({ text: t(locale, "deletedProblemset", { title: ps.title }), isError: false });
+    if (editingPsId === ps.id) setEditingPsId(null);
+    if (activeProblemset?.id === ps.id) handleBackToProblemsets();
+    setUnlockedTokens((prev) => {
+      const next = { ...prev };
+      delete next[ps.id];
+      return next;
+    });
+    await refreshAllData();
+  };
+
+  // Chọn một bài tập
+  const handleSelectProblem = async (id: string) => {
+    const res = await fetch(`/api/problems/${id}`);
+    if (res.ok) {
+      const data: ProblemDetail = await res.json();
+      setSelectedProblem(data);
+      setEditTitle(data.title);
+      setEditStatement(data.statement);
+      setEditingProblemId(data.id);
+      setResult(null);
+      setExpandedAssets({});
+      setShowFireworks(false);
+      setView("gym");
+      setCode(CODE_TEMPLATES[language]);
+      setSelectedSubmissionId(null);
+      setViewingSubmission(null);
+      setExpandedSubmissionCodes({});
+      setSubmissionCodeCache({});
+      await fetchSubmissions(id);
+    }
+  };
+
+  // Chọn bài trong tab Management: chỉnh sửa tại chỗ, không chuyển sang Gym
+  const handleSelectProblemInManagement = async (id: string) => {
+    const res = await fetch(`/api/problems/${id}`);
+    if (!res.ok) return;
+    const data: ProblemDetail = await res.json();
+    setSelectedProblem(data);
+    setEditTitle(data.title);
+    setEditStatement(data.statement);
+    setEditingProblemId(data.id);
+    setResult(null);
+    setExpandedAssets({});
+    setShowFireworks(false);
+    setCode(CODE_TEMPLATES[language]);
+    setSelectedSubmissionId(null);
+    setViewingSubmission(null);
+    setExpandedSubmissionCodes({});
+    setSubmissionCodeCache({});
+    setUploadMsg(null);
+    setEditMsg(null);
+    setTestFiles([]);
+    setReplaceTests(false);
+    await fetchSubmissions(id);
+  };
+
+  const handleUploadTestsForSelected = async () => {
+    if (!selectedProblem || testFiles.length === 0) return;
+    setUploadingTests(true);
+    setEditMsg(null);
+    try {
+      const formData = new FormData();
+      const zip = testFiles.find((f) => f.name.toLowerCase().endsWith(".zip"));
+      if (zip) formData.append("zip_file", zip);
+      for (const f of testFiles) {
+        if (f.name.toLowerCase().endsWith(".in") || f.name.toLowerCase().endsWith(".out")) {
+          formData.append("test_files", f);
+        }
+      }
+      formData.append("replace", String(replaceTests));
+      const res = await fetch(`/api/problems/${selectedProblem.id}/tests`, {
+        method: "POST",
+        body: formData,
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setEditMsg({ text: data.detail || t(locale, "testUploadError"), isError: true });
+        return;
+      }
+      await handleSelectProblemInManagement(selectedProblem.id);
+      await refreshAllData();
+      setEditMsg({
+        text: t(locale, "uploadedTests", { id: selectedProblem.id, count: data.test_count }),
+        isError: false,
+      });
+      setTestFiles([]);
+    } finally {
+      setUploadingTests(false);
+    }
+  };
+
+  const handleSaveProblem = async () => {
+    if (!editingProblemId) return;
+    const formData = new FormData();
+    formData.append("title", editTitle);
+    formData.append("statement", editStatement);
+    const res = await fetch(`/api/problems/${editingProblemId}`, {
+      method: "PUT",
+      body: formData,
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setEditMsg({ text: t(locale, "saveError"), isError: true });
+      return;
+    }
+    setSelectedProblem((prev) => prev ? { ...prev, title: data.title, statement: data.statement } : prev);
+    setEditTitle(data.title);
+    setEditStatement(data.statement);
+    await refreshAllData();
+    setEditMsg({ text: t(locale, "savedChanges", { id: data.id }), isError: false });
+  };
+
+  const fetchSubmissionDetail = async (submissionId: string): Promise<SubmissionDetail | null> => {
+    if (!selectedProblem) return null;
+    const cached = submissionCodeCache[submissionId];
+    if (cached) return cached;
+    const res = await fetch(`/api/problems/${selectedProblem.id}/submissions/${submissionId}`);
+    if (!res.ok) return null;
+    const data: SubmissionDetail = await res.json();
+    setSubmissionCodeCache((prev) => ({ ...prev, [submissionId]: data }));
+    return data;
+  };
+
+  const handleViewSubmission = async (submissionId: string) => {
+    setViewingSubmissionId(submissionId);
+    try {
+      const data = await fetchSubmissionDetail(submissionId);
+      if (data) {
+        setViewingSubmission(data);
+        setModalCodeVisible(true);
+      }
+    } finally {
+      setViewingSubmissionId(null);
+    }
+  };
+
+  const handleToggleSubmissionCode = async (submissionId: string) => {
+    if (expandedSubmissionCodes[submissionId]) {
+      setExpandedSubmissionCodes((prev) => ({ ...prev, [submissionId]: false }));
+      return;
+    }
+    setLoadingSubmissionCodeId(submissionId);
+    try {
+      await fetchSubmissionDetail(submissionId);
+      setExpandedSubmissionCodes((prev) => ({ ...prev, [submissionId]: true }));
+    } finally {
+      setLoadingSubmissionCodeId(null);
+    }
+  };
+
+  const handleUseSubmissionCode = () => {
+    if (!viewingSubmission) return;
+    setLanguage(viewingSubmission.language);
+    setCode(viewingSubmission.code);
+    setTimeLimit(viewingSubmission.time_limit || 1.0);
+    setResult({
+      overall: viewingSubmission.overall,
+      compile_error: viewingSubmission.compile_error,
+      results: viewingSubmission.results || [],
+      submission_id: viewingSubmission.id,
+    });
+    setSelectedSubmissionId(viewingSubmission.id);
+    setViewingSubmission(null);
+  };
+
+  const toggleAsset = (url: string) => {
+    setExpandedAssets((prev) => ({ ...prev, [url]: !prev[url] }));
+  };
+
+  // Đổi ngôn ngữ lập trình
+  const handleLanguageChange = (newLang: Language) => {
+    setLanguage(newLang);
+    setCode(CODE_TEMPLATES[newLang]);
+  };
+
+  const handleBulkImportSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!bulkZipFile) return;
+    setBulkImporting(true);
+    setBulkError("");
+    setBulkResult(null);
+    const formEl = e.currentTarget;
+    try {
+      const formData = new FormData();
+      formData.append("bundle_zip", bulkZipFile);
+      if (bulkProblemsetId) formData.append("problemset_id", bulkProblemsetId);
+      if (bulkCreatePsTitle.trim()) formData.append("create_problemset_title", bulkCreatePsTitle.trim());
+      formData.append("overwrite", String(bulkOverwrite));
+      formData.append("preserve_submissions", String(bulkPreserveSubs));
+
+      const res = await fetch("/api/problems/bulk-import", {
+        method: "POST",
+        body: formData,
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setBulkError(data.detail || t(locale, "bulkImportError"));
+        return;
+      }
+      setBulkResult(data as BulkImportResponse);
+      setBulkZipFile(null);
+      setBulkCreatePsTitle("");
+      formEl.reset();
+      await refreshAllData();
+    } catch {
+      setBulkError(t(locale, "bulkImportError"));
+    } finally {
+      setBulkImporting(false);
+    }
+  };
+
+  // Upload file .zip bộ test
+  const handleUploadSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!zipFile) return;
+
+    setUploadMsg({ text: t(locale, "uploadingProblem"), isError: false });
+    const formData = new FormData();
+    formData.append("problem_id", problemId);
+    formData.append("title", title);
+    formData.append("statement", statement);
+    if (newProblemProblemsetId) {
+      formData.append("problemset_id", newProblemProblemsetId);
+    }
+    formData.append("zip_file", zipFile);
+    for (const img of imageFiles) {
+      formData.append("images", img);
+    }
+    for (const pdf of pdfFiles) {
+      formData.append("pdf_files", pdf);
+    }
+
+    const res = await fetch("/api/problems", {
+      method: "POST",
+      body: formData,
+    });
+    const data = await res.json();
+
+    if (!res.ok) {
+      setUploadMsg({ text: t(locale, "uploadError"), isError: true });
+      return;
+    }
+
+    const extra = [
+      data.image_count ? t(locale, "imageWord", { count: data.image_count }) : "",
+      data.pdf_count ? t(locale, "pdfWord", { count: data.pdf_count }) : "",
+    ].filter(Boolean).join(", ");
+    setUploadMsg({
+      text: t(locale, "addedProblem", {
+        id: data.id,
+        count: data.test_count,
+        extra: extra ? `, ${extra}` : "",
+      }),
+      isError: false,
+    });
+    setProblemId("");
+    setTitle("");
+    setStatement("");
+    setZipFile(null);
+    setImageFiles([]);
+    setPdfFiles([]);
+    const assignedPsId = newProblemProblemsetId;
+    setNewProblemProblemsetId("");
+    e.currentTarget.reset();
+
+    await refreshAllData();
+    if (assignedPsId) {
+      const targetPs = manageProblemsets.find((ps) => ps.id === assignedPsId);
+      if (targetPs && (!targetPs.has_password || unlockedTokens[targetPs.id])) {
+        await loadProblemsetWithToken(targetPs, unlockedTokens[targetPs.id]);
+      }
+      await handleSelectProblem(data.id);
+    } else {
+      setActiveProblemset(null);
+      setActiveUnassignedMode(true);
+      await handleSelectProblem(data.id);
+    }
+    setView("gym");
+  };
+
+  const handleUploadImagesForSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (!selectedProblem) return;
+    const files = Array.from(e.target.files || []);
+    if (!files.length) return;
+
+    setUploadingImages(true);
+    setUploadMsg(null);
+    try {
+      const formData = new FormData();
+      for (const f of files) formData.append("images", f);
+      const res = await fetch(`/api/problems/${selectedProblem.id}/images`, {
+        method: "POST",
+        body: formData,
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setUploadMsg({ text: t(locale, "imageUploadError"), isError: true });
+        return;
+      }
+      await handleSelectProblemInManagement(selectedProblem.id);
+      await fetchProblems();
+      setUploadMsg({ text: t(locale, "uploadedImages", { count: data.uploaded?.length || files.length, id: selectedProblem.id }), isError: false });
+    } finally {
+      setUploadingImages(false);
+      e.target.value = "";
+    }
+  };
+
+  const handleUploadPdfsForSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (!selectedProblem) return;
+    const files = Array.from(e.target.files || []);
+    if (!files.length) return;
+
+    setUploadingPdfs(true);
+    setUploadMsg(null);
+    try {
+      const formData = new FormData();
+      for (const f of files) formData.append("pdf_files", f);
+      const res = await fetch(`/api/problems/${selectedProblem.id}/pdfs`, {
+        method: "POST",
+        body: formData,
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setUploadMsg({ text: t(locale, "pdfUploadError"), isError: true });
+        return;
+      }
+      await handleSelectProblemInManagement(selectedProblem.id);
+      await fetchProblems();
+      setUploadMsg({ text: t(locale, "uploadedPdfs", { count: data.uploaded?.length || files.length, id: selectedProblem.id }), isError: false });
+    } finally {
+      setUploadingPdfs(false);
+      e.target.value = "";
+    }
+  };
+
+  // Nộp code biên dịch & chấm bài
+  const handleCodeSubmit = async () => {
+    if (!selectedProblem) {
+      alert(t(locale, "selectProblemAlert"));
+      return;
+    }
+
+    setIsSubmitting(true);
+    setResult(null);
+
+    try {
+      const res = await fetch("/api/submit", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          problem_id: selectedProblem.id,
+          language,
+          code,
+          time_limit: timeLimit,
+        }),
+      });
+      const data: SubmissionResponse = await res.json();
+      setResult(data);
+      if (selectedProblem) {
+        await fetchSubmissions(selectedProblem.id);
+        if (data.submission_id) setSelectedSubmissionId(data.submission_id);
+      }
+      if (data.overall === "AC" && data.results.length > 0 && data.results.every((r) => r.verdict === "AC")) {
+        setShowFireworks(true);
+      }
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const allProblemsetTags = Array.from(
+    new Set(problemsets.flatMap((ps) => ps.tags || [])),
+  ).sort((a, b) => a.localeCompare(b));
+
+  const filteredProblemsets = problemsets.filter((ps) => {
+    if (psStatusFilter !== "all" && ps.status !== psStatusFilter) return false;
+    if (psTagFilter && !(ps.tags || []).some((tag) => tag.toLowerCase() === psTagFilter.toLowerCase())) {
+      return false;
+    }
+    const q = psSearch.trim().toLowerCase();
+    if (q) {
+      const hitTitle = ps.title.toLowerCase().includes(q);
+      const hitId = ps.id.toLowerCase().includes(q);
+      const hitTag = (ps.tags || []).some((tag) => tag.toLowerCase().includes(q));
+      if (!hitTitle && !hitId && !hitTag) return false;
+    }
+    return true;
+  });
+
+  const inGymLobby = view === "gym" && !activeProblemset && !activeUnassignedMode;
+  const gymProblemList = activeProblemset ? activeProblemset.problems : unassignedProblems;
+
+  return (
+    <div className="app-wrapper">
+      <BackgroundSlideshow intervalMs={10000} opacity={0.33} />
+      <Snow enabled={snowEnabled} />
+      <Fireworks active={showFireworks} />
+      <header className="topbar">
+        <div className="brand-block">
+          <h1>LOCAL OJ</h1>
+          <p>{t(locale, "brandSubtitle")}</p>
+        </div>
+        <div className="topbar-right">
+          <span>C++17 · C17 · Python 3</span>
+          <button
+            type="button"
+            className="theme-toggle"
+            onClick={() => setSnowEnabled((v) => !v)}
+            title={t(locale, "snowTitle")}
+            aria-label={t(locale, "snowTitle")}
+          >
+            {snowEnabled ? t(locale, "snowOn") : t(locale, "snowOff")}
+          </button>
+          <button
+            type="button"
+            className="theme-toggle"
+            onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+            title={t(locale, "themeTitle")}
+            aria-label={t(locale, "themeAria")}
+          >
+            {theme === "dark" ? t(locale, "lightMode") : t(locale, "darkMode")}
+          </button>
+          <div className="locale-switcher" aria-label="Language">
+            {(["vi", "en", "zh-TW"] as Locale[]).map((loc) => (
+              <button
+                key={loc}
+                type="button"
+                className={`locale-btn ${locale === loc ? "active" : ""}`}
+                onClick={() => setLocale(loc)}
+                title={loc}
+              >
+                {LOCALE_LABELS[loc]}
+              </button>
+            ))}
+          </div>
+        </div>
+      </header>
+
+      <div className="content-nav-wrap">
+        <div className="content-nav">
+          <button
+            type="button"
+            className={`nav-tab ${view === "gym" ? "active" : ""}`}
+            onClick={() => setView("gym")}
+          >
+            Gym
+            <span>{t(locale, "navGymHint")}</span>
+          </button>
+          <button
+            type="button"
+            className={`nav-tab ${view === "management" ? "active" : ""}`}
+            onClick={() => setView("management")}
+          >
+            Management
+            <span>{t(locale, "navManagementHint")}</span>
+          </button>
+        </div>
+      </div>
+
+      <main
+        className={`container ${
+          inGymLobby
+            ? "lobby-layout"
+            : view === "management"
+              ? "management-layout"
+              : ""
+        }`}
+      >
+        {view === "gym" ? (
+          inGymLobby ? (
+            <section className="panel ps-lobby-panel">
+              <div className="ps-lobby-head">
+                <div>
+                  <p className="eyebrow">{t(locale, "gymMode")}</p>
+                  <h2>{t(locale, "problemsetsTitle")}</h2>
+                  <p className="muted">{t(locale, "problemsetsSubtitle")}</p>
+                </div>
+                <span className="badge">{t(locale, "problemsetsCount", { count: problemsets.length })}</span>
+              </div>
+
+              <div className="ps-filter-bar">
+                <input
+                  type="text"
+                  className="ps-search-input"
+                  placeholder={t(locale, "problemsetSearchPlaceholder")}
+                  value={psSearch}
+                  onChange={(e) => setPsSearch(e.target.value)}
+                />
+                <select
+                  className="ps-filter-select"
+                  value={psStatusFilter}
+                  onChange={(e) => setPsStatusFilter(e.target.value as "all" | ProblemsetStatus)}
+                >
+                  <option value="all">{t(locale, "allStatuses")}</option>
+                  {PROBLEMSET_STATUSES.map((st) => (
+                    <option key={st} value={st}>{getStatusLabel(locale, st)}</option>
+                  ))}
+                </select>
+                {allProblemsetTags.length > 0 && (
+                  <select
+                    className="ps-filter-select"
+                    value={psTagFilter}
+                    onChange={(e) => setPsTagFilter(e.target.value)}
+                  >
+                    <option value="">{t(locale, "allTags")}</option>
+                    {allProblemsetTags.map((tag) => (
+                      <option key={tag} value={tag}>{tag}</option>
+                    ))}
+                  </select>
+                )}
+              </div>
+
+              {problemsets.length === 0 ? (
+                <div className="ps-empty-state">
+                  <p className="muted">{t(locale, "problemsetsEmpty")}</p>
+                </div>
+              ) : filteredProblemsets.length === 0 ? (
+                <div className="ps-empty-state">
+                  <p className="muted">{t(locale, "noMatchingProblemsets")}</p>
+                </div>
+              ) : (
+                <div className="ps-grid">
+                  {filteredProblemsets.map((ps) => {
+                    const isUnlocked = !ps.has_password || !!unlockedTokens[ps.id];
+                    return (
+                      <article
+                        key={ps.id}
+                        className="ps-card"
+                        onClick={() => void handleEnterProblemset(ps)}
+                        role="button"
+                        tabIndex={0}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            void handleEnterProblemset(ps);
+                          }
+                        }}
+                      >
+                        <div className="ps-card-top">
+                          <span className={`ps-status ps-status-${ps.status}`}>
+                            {getStatusLabel(locale, ps.status)}
+                          </span>
+                          {ps.has_password ? (
+                            <span className={`ps-lock-badge ${isUnlocked ? "unlocked" : ""}`}>
+                              {isUnlocked ? `🔓 ${t(locale, "unlockedLabel")}` : `🔒 ${t(locale, "passwordProtected")}`}
+                            </span>
+                          ) : (
+                            <span className="ps-lock-badge open">{t(locale, "noPassword")}</span>
+                          )}
+                        </div>
+
+                        <h3 className="ps-card-title">{ps.title}</h3>
+
+                        <div className="ps-card-meta">
+                          {ps.date_time ? (
+                            <span>
+                              <strong>{t(locale, "problemsetStartAt")}</strong> {formatSchedule(locale, ps.date_time)}
+                            </span>
+                          ) : (
+                            <span className="muted">{t(locale, "noSchedule")}</span>
+                          )}
+                          {ps.end_time && (
+                            <span>
+                              <strong>{t(locale, "problemsetEndAt")}</strong> {formatSchedule(locale, ps.end_time)}
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="ps-tags">
+                          {(ps.tags || []).length > 0 ? (
+                            ps.tags.map((tag) => (
+                              <span key={tag} className="ps-tag">#{tag}</span>
+                            ))
+                          ) : (
+                            <span className="muted ps-no-tag">{t(locale, "noTags")}</span>
+                          )}
+                        </div>
+
+                        <div className="ps-card-footer">
+                          <span className="badge">{t(locale, "problemsCount", { count: ps.problem_count })}</span>
+                          <span className="ps-enter-hint">{t(locale, "enterProblemset")} →</span>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+
+              {unassignedProblems.length > 0 && (
+                <div className="ps-unassigned-section">
+                  <div
+                    className="ps-card ps-card-unassigned"
+                    onClick={handleEnterUnassigned}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        handleEnterUnassigned();
+                      }
+                    }}
+                  >
+                    <div>
+                      <h3 className="ps-card-title">{t(locale, "unassignedTitle")}</h3>
+                      <p className="muted" style={{ margin: "4px 0 0" }}>{t(locale, "unassignedDesc")}</p>
+                    </div>
+                    <div className="ps-unassigned-right">
+                      <span className="badge">{t(locale, "problemsCount", { count: unassignedProblems.length })}</span>
+                      <span className="ps-enter-hint">{t(locale, "enterProblemset")} →</span>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </section>
+          ) : (
+            <>
+              <div className="ps-breadcrumb-bar">
+                <button
+                  type="button"
+                  className="ps-back-btn"
+                  onClick={handleBackToProblemsets}
+                >
+                  ← {t(locale, "backToProblemsets")}
+                </button>
+                <div className="ps-breadcrumb-info">
+                  <strong>{activeProblemset ? activeProblemset.title : t(locale, "unassignedTitle")}</strong>
+                  {activeProblemset && (
+                    <>
+                      <span className={`ps-status ps-status-${activeProblemset.status}`}>
+                        {getStatusLabel(locale, activeProblemset.status)}
+                      </span>
+                      {activeProblemset.date_time && (
+                        <span className="submission-meta">
+                          {t(locale, "problemsetStartAt")} {formatSchedule(locale, activeProblemset.date_time)}
+                        </span>
+                      )}
+                      {activeProblemset.end_time && (
+                        <span className="submission-meta">
+                          {t(locale, "problemsetEndAt")} {formatSchedule(locale, activeProblemset.end_time)}
+                        </span>
+                      )}
+                      {(activeProblemset.tags || []).map((tag) => (
+                        <span key={tag} className="ps-tag">#{tag}</span>
+                      ))}
+                    </>
+                  )}
+                </div>
+                {activeProblemset?.has_password && (
+                  <button
+                    type="button"
+                    className="ps-back-btn"
+                    onClick={() => handleLockProblemset(activeProblemset.id)}
+                  >
+                    🔒 {t(locale, "lockProblemset")}
+                  </button>
+                )}
+              </div>
+
+              <aside>
+                <section className="panel">
+                  <div className="panel-header-row">
+                    <h3>{t(locale, "problemsTitle")}</h3>
+                    <span className="badge">{t(locale, "problemsCount", { count: gymProblemList.length })}</span>
+                  </div>
+                  {gymProblemList.length === 0 ? (
+                    <p className="muted">
+                      {activeProblemset ? t(locale, "noProblemsSelectedYet") : t(locale, "problemsEmptyGym")}
+                    </p>
+                  ) : (
+                    gymProblemList.map((p) => (
+                      <div
+                        key={p.id}
+                        className={`problem-item ${selectedProblem?.id === p.id ? "active" : ""}`}
+                        onClick={() => handleSelectProblem(p.id)}
+                      >
+                        <span>
+                          {p.id} - {p.title}
+                        </span>
+                        <span className="badge">{t(locale, "testsCount", { count: p.test_count })}</span>
+                      </div>
+                    ))
+                  )}
+                </section>
+              </aside>
+
+              <section className="panel">
+              {selectedProblem ? (
+                <div>
+                  <div className="gym-problem-head">
+                    <div>
+                      <p className="eyebrow">{t(locale, "gymMode")}</p>
+                      <h2>
+                        {selectedProblem.id} — {selectedProblem.title}
+                      </h2>
+                      <p className="muted">{t(locale, "testCases", { count: selectedProblem.test_count })}</p>
+                    </div>
+                  </div>
+
+                  <p className="statement">
+                    {selectedProblem.statement || t(locale, "noStatement")}
+                  </p>
+
+                  <div className="problem-images-block">
+                    <div className="problem-images-header">
+                      <strong>{t(locale, "problemImages")}</strong>
+                    </div>
+                    {selectedProblem.images && selectedProblem.images.length > 0 ? (
+                      <div className="asset-list">
+                        {selectedProblem.images.map((img) => {
+                          const open = !!expandedAssets[img.url];
+                          return (
+                            <div key={img.url} className="asset-card">
+                              <div className="asset-card-header">
+                                <button type="button" className="asset-toggle" onClick={() => toggleAsset(img.url)}>
+                                  <span className="pdf-icon img-icon">IMG</span>
+                                  <span className="pdf-name" title={img.name}>{img.name}</span>
+                                  <span className="asset-toggle-hint">{open ? t(locale, "hide") : t(locale, "show")}</span>
+                                </button>
+                                <a href={img.url} target="_blank" rel="noreferrer" className="pdf-open-link">
+                                  {t(locale, "openNewTab")}
+                                </a>
+                              </div>
+                              {open && (
+                                <div className="image-preview-wrap">
+                                  <img src={img.url} alt={img.name} className="image-preview" loading="lazy" />
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <p className="muted">{t(locale, "noImages")}</p>
+                    )}
+                  </div>
+
+                  <div className="problem-images-block">
+                    <div className="problem-images-header">
+                      <strong>{t(locale, "pdfDocs")}</strong>
+                    </div>
+                    {selectedProblem.pdfs && selectedProblem.pdfs.length > 0 ? (
+                      <div className="asset-list">
+                        {selectedProblem.pdfs.map((pdf) => {
+                          const open = !!expandedAssets[pdf.url];
+                          return (
+                            <div key={pdf.url} className="asset-card">
+                              <div className="asset-card-header">
+                                <button type="button" className="asset-toggle" onClick={() => toggleAsset(pdf.url)}>
+                                  <span className="pdf-icon">PDF</span>
+                                  <span className="pdf-name" title={pdf.name}>{pdf.name}</span>
+                                  <span className="asset-toggle-hint">{open ? t(locale, "hide") : t(locale, "show")}</span>
+                                </button>
+                                <a href={pdf.url} target="_blank" rel="noreferrer" className="pdf-open-link">
+                                  {t(locale, "openNewTab")}
+                                </a>
+                              </div>
+                              {open && <iframe src={pdf.url} className="pdf-preview" title={pdf.name} />}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <p className="muted">{t(locale, "noPdfs")}</p>
+                    )}
+                  </div>
+
+                  {selectedProblem.sample && (
+                    <div className="sample-box">
+                      <div>
+                        <strong>{t(locale, "sampleInput", { name: selectedProblem.sample.name })}</strong>
+                        <pre>{selectedProblem.sample.input}</pre>
+                      </div>
+                      <div>
+                        <strong>{t(locale, "sampleOutput", { name: selectedProblem.sample.name })}</strong>
+                        <pre>{selectedProblem.sample.output}</pre>
+                      </div>
+                    </div>
+                  )}
+
+                  <hr />
+
+                  <h3>{t(locale, "codePlace")}</h3>
+                  <div className="toolbar">
+                    <label>{t(locale, "languageLabel")}</label>
+                    <select
+                      value={language}
+                      onChange={(e) => handleLanguageChange(e.target.value as Language)}
+                    >
+                      <option value="cpp">C++17 (g++ -O2)</option>
+                      <option value="c">C17 (gcc -O2)</option>
+                      <option value="python">Python 3</option>
+                    </select>
+
+                    <label>{t(locale, "timeLimitLabel")}</label>
+                    <input
+                      type="number"
+                      step={0.5}
+                      min={0.5}
+                      max={10}
+                      value={timeLimit}
+                      onChange={(e) => setTimeLimit(parseFloat(e.target.value) || 1.0)}
+                      style={{ width: 75 }}
+                    />
+
+                    <button onClick={handleCodeSubmit} disabled={isSubmitting}>
+                      {isSubmitting ? t(locale, "judging") : t(locale, "submit")}
+                    </button>
+                  </div>
+
+                  <CodeEditor
+                    value={code}
+                    language={language}
+                    onChange={setCode}
+                    onSubmitShortcut={() => {
+                      if (!isSubmitting) void handleCodeSubmit();
+                    }}
+                  />
+                  <p className="muted shortcut-hint">{t(locale, "shortcutHint").split("Alt + Enter")[0]}<kbd>Alt</kbd> + <kbd>Enter</kbd>{t(locale, "shortcutHint").split("Alt + Enter")[1]}</p>
+
+                  {result && (
+                    <div style={{ marginTop: 18 }}>
+                      {result.overall === "AC" && (
+                        <div className="celebrate-banner">
+                          <strong>{t(locale, "congratsTitle")}</strong>
+                          <span>{t(locale, "congratsDesc")}</span>
+                        </div>
+                      )}
+                      <h3>
+                        {t(locale, "overallResult")} <span className={`verdict ${result.overall}`}>{result.overall}</span>
+                      </h3>
+
+                      {result.overall === "CE" && result.compile_error ? (
+                        <pre className="detail-pre">{result.compile_error}</pre>
+                      ) : (
+                        <table>
+                          <thead>
+                            <tr>
+                              <th>{t(locale, "tableTest")}</th>
+                              <th>{t(locale, "tableVerdict")}</th>
+                              <th>{t(locale, "tableTime")}</th>
+                              <th>{t(locale, "tableDetail")}</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {result.results.map((r) => (
+                              <tr key={r.test}>
+                                <td>Test #{r.test}</td>
+                                <td className={`verdict ${r.verdict}`}>{r.verdict}</td>
+                                <td>{r.time_ms} ms</td>
+                                <td>{r.detail ? <pre className="detail-pre">{r.detail}</pre> : "OK"}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="submissions-block">
+                    <div className="panel-header-row">
+                      <h3>{t(locale, "submissions")}</h3>
+                      <span className="badge">{submissions.length}</span>
+                    </div>
+                    {submissions.length === 0 ? (
+                      <p className="muted">{t(locale, "submissionsEmpty")}</p>
+                    ) : (
+                      <div className="submission-list">
+                        {submissions.map((s) => (
+                          <div
+                            key={s.id}
+                            className={`submission-item ${selectedSubmissionId === s.id ? "active" : ""}`}
+                          >
+                            <div className="submission-item-main">
+                              <span className={`verdict ${s.overall}`}>{s.overall}</span>
+                              <span className="submission-meta">{s.language}</span>
+                              <span className="submission-meta">{formatDate(locale, s.created_at)}</span>
+                              <button
+                                type="button"
+                                className="submission-view-btn"
+                                onClick={() => void handleToggleSubmissionCode(s.id)}
+                                disabled={loadingSubmissionCodeId === s.id}
+                              >
+                                {loadingSubmissionCodeId === s.id
+                                  ? t(locale, "loading")
+                                  : expandedSubmissionCodes[s.id]
+                                    ? t(locale, "hideCode")
+                                    : t(locale, "viewCode")}
+                              </button>
+                              <button
+                                type="button"
+                                className="submission-view-btn"
+                                onClick={() => void handleViewSubmission(s.id)}
+                                disabled={viewingSubmissionId === s.id}
+                              >
+                                {viewingSubmissionId === s.id ? t(locale, "loading") : t(locale, "details")}
+                              </button>
+                            </div>
+                            {expandedSubmissionCodes[s.id] && submissionCodeCache[s.id] && (
+                              <div className="submission-code-inline">
+                                <div className="submission-code-inline-actions">
+                                  <span className="submission-meta">{t(locale, "codeSubmission")}</span>
+                                  <button
+                                    type="button"
+                                    className="submission-view-btn"
+                                    onClick={() => {
+                                      const detail = submissionCodeCache[s.id];
+                                      setLanguage(detail.language);
+                                      setCode(detail.code);
+                                      setTimeLimit(detail.time_limit || 1.0);
+                                      setResult({
+                                        overall: detail.overall,
+                                        compile_error: detail.compile_error,
+                                        results: detail.results || [],
+                                        submission_id: detail.id,
+                                      });
+                                      setSelectedSubmissionId(detail.id);
+                                      setExpandedSubmissionCodes((prev) => ({ ...prev, [s.id]: false }));
+                                    }}
+                                  >
+                                    {t(locale, "loadIntoEditor")}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="submission-view-btn"
+                                    onClick={() => setExpandedSubmissionCodes((prev) => ({ ...prev, [s.id]: false }))}
+                                  >
+                                    {t(locale, "hideCode")}
+                                  </button>
+                                </div>
+                                <CodeViewer code={submissionCodeCache[s.id].code || ""} language={submissionCodeCache[s.id].language} />
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <div className="empty-gym">
+                  <p className="eyebrow">{t(locale, "gymMode")}</p>
+                  <h2>{t(locale, "emptyGymTitle")}</h2>
+                  <p className="muted">{t(locale, "emptyGymDesc")}</p>
+                </div>
+              )}
+            </section>
+          </>
+          )
+        ) : (
+          <>
+            <div className="mgmt-subnav">
+              <button
+                type="button"
+                className={`mgmt-subtab ${mgmtTab === "problemsets" ? "active" : ""}`}
+                onClick={() => setMgmtTab("problemsets")}
+              >
+                {t(locale, "mgmtTabProblemsets")}
+                <span className="badge">{manageProblemsets.length}</span>
+              </button>
+              <button
+                type="button"
+                className={`mgmt-subtab ${mgmtTab === "problems" ? "active" : ""}`}
+                onClick={() => setMgmtTab("problems")}
+              >
+                {t(locale, "mgmtTabProblems")}
+                <span className="badge">{problems.length}</span>
+              </button>
+            </div>
+
+            {mgmtTab === "problemsets" ? (
+              <>
+                <section className="panel">
+                  <p className="eyebrow">Management · Problemsets</p>
+                  <h2>{t(locale, "createProblemset")}</h2>
+                  <p className="muted" style={{ marginBottom: 14 }}>
+                    {t(locale, "createProblemsetDesc")}
+                  </p>
+                  <form onSubmit={handleCreateProblemset}>
+                    <input
+                      type="text"
+                      placeholder={t(locale, "problemsetTitlePlaceholder")}
+                      value={newPsTitle}
+                      onChange={(e) => setNewPsTitle(e.target.value)}
+                      required
+                    />
+                    <input
+                      type="text"
+                      placeholder={t(locale, "problemsetIdPlaceholder")}
+                      value={newPsId}
+                      onChange={(e) => setNewPsId(e.target.value)}
+                    />
+                    <div className="ps-form-row">
+                      <div>
+                        <label className="field-label">{t(locale, "problemsetDateTimeLabel")}</label>
+                        <input
+                          type="datetime-local"
+                          value={newPsDateTime}
+                          onChange={(e) => setNewPsDateTime(e.target.value)}
+                        />
+                      </div>
+                      <div>
+                        <label className="field-label">{t(locale, "problemsetEndTimeLabel")}</label>
+                        <input
+                          type="datetime-local"
+                          value={newPsEndTime}
+                          onChange={(e) => setNewPsEndTime(e.target.value)}
+                        />
+                      </div>
+                    </div>
+                    <label className="field-label">{t(locale, "problemsetTagsLabel")}</label>
+                    <input
+                      type="text"
+                      placeholder={t(locale, "problemsetTagsPlaceholder")}
+                      value={newPsTags}
+                      onChange={(e) => setNewPsTags(e.target.value)}
+                    />
+                    <div className="ps-form-row">
+                      <div>
+                        <label className="field-label">{t(locale, "problemsetStatusLabel")}</label>
+                        <select
+                          value={newPsStatus}
+                          onChange={(e) => setNewPsStatus(e.target.value as ProblemsetStatus)}
+                        >
+                          {PROBLEMSET_STATUSES.map((st) => (
+                            <option key={st} value={st}>{getStatusLabel(locale, st)}</option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="field-label">{t(locale, "problemsetPasswordLabel")}</label>
+                        <input
+                          type="password"
+                          placeholder={t(locale, "problemsetPasswordPlaceholder")}
+                          value={newPsPassword}
+                          onChange={(e) => setNewPsPassword(e.target.value)}
+                        />
+                      </div>
+                    </div>
+                    <label className="field-label">{t(locale, "problemsetAssignProblems")}</label>
+                    <div className="ps-problem-picker">
+                      {problems.length === 0 ? (
+                        <p className="muted" style={{ margin: 0 }}>{t(locale, "noProblems")}</p>
+                      ) : (
+                        problems.map((p) => (
+                          <label key={p.id} className="checkbox-row ps-picker-item">
+                            <input
+                              type="checkbox"
+                              checked={newPsProblemIds.includes(p.id)}
+                              onChange={() => toggleProblemIdInList(newPsProblemIds, p.id, setNewPsProblemIds)}
+                            />
+                            <span>{p.id} - {p.title}</span>
+                          </label>
+                        ))
+                      )}
+                    </div>
+                    <button type="submit">{t(locale, "createProblemsetBtn")}</button>
+                  </form>
+                  {psMsg && <p className={psMsg.isError ? "WA" : "AC"}>{psMsg.text}</p>}
+                </section>
+
+                <section className="panel">
+                  <div className="panel-header-row">
+                    <div>
+                      <p className="eyebrow">Management · Problemsets</p>
+                      <h2>{t(locale, "manageProblemsets")}</h2>
+                    </div>
+                    <span className="badge">{t(locale, "problemsetsCount", { count: manageProblemsets.length })}</span>
+                  </div>
+                  <p className="muted" style={{ marginBottom: 12 }}>{t(locale, "manageProblemsetsDesc")}</p>
+                  <div className="management-list">
+                    {manageProblemsets.length === 0 ? (
+                      <p className="muted">{t(locale, "problemsetsEmpty")}</p>
+                    ) : (
+                      manageProblemsets.map((ps) => (
+                        <div
+                          key={ps.id}
+                          className={`problem-item ${editingPsId === ps.id ? "active" : ""}`}
+                          onClick={() => handleSelectProblemsetForEdit(ps)}
+                        >
+                          <div className="ps-mgmt-item-title">
+                            <span>{ps.title}</span>
+                            <div className="ps-mgmt-item-badges">
+                              <span className={`ps-status ps-status-${ps.status}`}>
+                                {getStatusLabel(locale, ps.status)}
+                              </span>
+                              {ps.has_password && <span className="ps-lock-badge">🔒</span>}
+                            </div>
+                          </div>
+                          <span className="badge">{t(locale, "problemsCount", { count: ps.problem_count })}</span>
+                        </div>
+                      ))
+                    )}
+                  </div>
+
+                  {editingPsId && (
+                    <div className="edit-problem-block" style={{ marginTop: 16 }}>
+                      <p className="eyebrow">{t(locale, "editProblemset")} ({editingPsId})</p>
+                      <input
+                        type="text"
+                        value={editPsTitle}
+                        onChange={(e) => setEditPsTitle(e.target.value)}
+                        placeholder={t(locale, "problemsetTitlePlaceholder")}
+                      />
+                      <div className="ps-form-row">
+                        <div>
+                          <label className="field-label">{t(locale, "problemsetDateTimeLabel")}</label>
+                          <input
+                            type="datetime-local"
+                            value={editPsDateTime}
+                            onChange={(e) => setEditPsDateTime(e.target.value)}
+                          />
+                        </div>
+                        <div>
+                          <label className="field-label">{t(locale, "problemsetEndTimeLabel")}</label>
+                          <input
+                            type="datetime-local"
+                            value={editPsEndTime}
+                            onChange={(e) => setEditPsEndTime(e.target.value)}
+                          />
+                        </div>
+                      </div>
+                      <label className="field-label">{t(locale, "problemsetTagsLabel")}</label>
+                      <input
+                        type="text"
+                        value={editPsTags}
+                        onChange={(e) => setEditPsTags(e.target.value)}
+                        placeholder={t(locale, "problemsetTagsPlaceholder")}
+                      />
+                      <div className="ps-form-row">
+                        <div>
+                          <label className="field-label">{t(locale, "problemsetStatusLabel")}</label>
+                          <select
+                            value={editPsStatus}
+                            onChange={(e) => setEditPsStatus(e.target.value as ProblemsetStatus)}
+                          >
+                            {PROBLEMSET_STATUSES.map((st) => (
+                              <option key={st} value={st}>{getStatusLabel(locale, st)}</option>
+                            ))}
+                          </select>
+                        </div>
+                        <div>
+                          <label className="field-label">{t(locale, "problemsetPasswordLabel")}</label>
+                          <input
+                            type="password"
+                            value={editPsPassword}
+                            onChange={(e) => {
+                              setEditPsPassword(e.target.value);
+                              if (e.target.value) setEditPsClearPassword(false);
+                            }}
+                            placeholder={t(locale, "problemsetNewPasswordPlaceholder")}
+                          />
+                        </div>
+                      </div>
+                      {manageProblemsets.find((p) => p.id === editingPsId)?.has_password && (
+                        <label className="checkbox-row">
+                          <input
+                            type="checkbox"
+                            checked={editPsClearPassword}
+                            onChange={(e) => {
+                              setEditPsClearPassword(e.target.checked);
+                              if (e.target.checked) setEditPsPassword("");
+                            }}
+                          />
+                          {t(locale, "problemsetClearPassword")}
+                        </label>
+                      )}
+                      <label className="field-label">{t(locale, "problemsetAssignProblems")}</label>
+                      <div className="ps-problem-picker">
+                        {problems.length === 0 ? (
+                          <p className="muted" style={{ margin: 0 }}>{t(locale, "noProblems")}</p>
+                        ) : (
+                          problems.map((p) => (
+                            <label key={p.id} className="checkbox-row ps-picker-item">
+                              <input
+                                type="checkbox"
+                                checked={editPsProblemIds.includes(p.id)}
+                                onChange={() => toggleProblemIdInList(editPsProblemIds, p.id, setEditPsProblemIds)}
+                              />
+                              <span>{p.id} - {p.title}</span>
+                            </label>
+                          ))
+                        )}
+                      </div>
+                      <div className="ps-edit-actions">
+                        <button type="button" onClick={() => void handleUpdateProblemset()}>
+                          {t(locale, "saveChanges")}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-danger"
+                          onClick={() => {
+                            const target = manageProblemsets.find((p) => p.id === editingPsId);
+                            if (target) void handleDeleteProblemset(target);
+                          }}
+                        >
+                          {t(locale, "deleteProblemsetBtn")}
+                        </button>
+                      </div>
+                      {editPsMsg && <p className={editPsMsg.isError ? "WA" : "AC"}>{editPsMsg.text}</p>}
+                    </div>
+                  )}
+                </section>
+              </>
+            ) : (
+              <>
+            <section className="panel">
+              <p className="eyebrow">Management</p>
+              <h2>{t(locale, "addProblem")}</h2>
+              <p className="muted" style={{ marginBottom: 14 }}>
+                {t(locale, "addProblemDesc")}
+              </p>
+              <form onSubmit={handleUploadSubmit}>
+                <input
+                  type="text"
+                  placeholder={t(locale, "problemIdPlaceholder")}
+                  value={problemId}
+                  onChange={(e) => setProblemId(e.target.value)}
+                  required
+                />
+                <input
+                  type="text"
+                  placeholder={t(locale, "titlePlaceholder")}
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
+                  required
+                />
+                <label className="field-label">{t(locale, "assignToProblemsetOptional")}</label>
+                <select
+                  value={newProblemProblemsetId}
+                  onChange={(e) => setNewProblemProblemsetId(e.target.value)}
+                >
+                  <option value="">{t(locale, "noProblemsetAssigned")}</option>
+                  {manageProblemsets.map((ps) => (
+                    <option key={ps.id} value={ps.id}>{ps.title}</option>
+                  ))}
+                </select>
+                <textarea
+                  rows={5}
+                  placeholder={t(locale, "statementPlaceholder")}
+                  value={statement}
+                  onChange={(e) => setStatement(e.target.value)}
+                />
+                <label className="field-label">{t(locale, "testsZip")}</label>
+                <input
+                  type="file"
+                  accept=".zip"
+                  onChange={(e) => setZipFile(e.target.files?.[0] ?? null)}
+                  required
+                />
+                <label className="field-label">{t(locale, "imagesOptional")}</label>
+                <input
+                  type="file"
+                  accept="image/*"
+                  multiple
+                  onChange={(e) => setImageFiles(Array.from(e.target.files || []))}
+                />
+                {imageFiles.length > 0 && <p className="muted">{t(locale, "selectedImages", { count: imageFiles.length })}</p>}
+                <label className="field-label">{t(locale, "pdfsOptional")}</label>
+                <input
+                  type="file"
+                  accept="application/pdf,.pdf"
+                  multiple
+                  onChange={(e) => setPdfFiles(Array.from(e.target.files || []))}
+                />
+                {pdfFiles.length > 0 && <p className="muted">{t(locale, "selectedPdfs", { count: pdfFiles.length })}</p>}
+                <button type="submit">{t(locale, "uploadProblem")}</button>
+              </form>
+              {uploadMsg && <p className={uploadMsg.isError ? "WA" : "AC"}>{uploadMsg.text}</p>}
+
+              <hr />
+
+              <div className="bulk-import-card">
+                <p className="eyebrow">Management · Batch</p>
+                <h3>{t(locale, "bulkImportTitle")}</h3>
+                <p className="muted" style={{ marginTop: 0, marginBottom: 10 }}>
+                  {t(locale, "bulkImportDesc")}
+                </p>
+                <form onSubmit={handleBulkImportSubmit}>
+                  <label className="field-label">{t(locale, "bulkBundleLabel")}</label>
+                  <input
+                    type="file"
+                    accept=".zip"
+                    onChange={(e) => setBulkZipFile(e.target.files?.[0] ?? null)}
+                    required
+                  />
+                  <label className="field-label">{t(locale, "assignToProblemsetOptional")}</label>
+                  <select
+                    value={bulkProblemsetId}
+                    onChange={(e) => setBulkProblemsetId(e.target.value)}
+                  >
+                    <option value="">{t(locale, "noProblemsetAssigned")}</option>
+                    {manageProblemsets.map((ps) => (
+                      <option key={ps.id} value={ps.id}>{ps.title}</option>
+                    ))}
+                  </select>
+                  <label className="field-label">{t(locale, "bulkCreatePsLabel")}</label>
+                  <input
+                    type="text"
+                    placeholder={t(locale, "bulkCreatePsPlaceholder")}
+                    value={bulkCreatePsTitle}
+                    onChange={(e) => setBulkCreatePsTitle(e.target.value)}
+                  />
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={bulkOverwrite}
+                      onChange={(e) => setBulkOverwrite(e.target.checked)}
+                    />
+                    {t(locale, "bulkOverwriteLabel")}
+                  </label>
+                  <label className="checkbox-row" style={{ opacity: bulkOverwrite ? 1 : 0.55 }}>
+                    <input
+                      type="checkbox"
+                      checked={bulkPreserveSubs}
+                      disabled={!bulkOverwrite}
+                      onChange={(e) => setBulkPreserveSubs(e.target.checked)}
+                    />
+                    {t(locale, "bulkPreserveSubsLabel")}
+                  </label>
+                  <button type="submit" disabled={!bulkZipFile || bulkImporting}>
+                    {bulkImporting ? t(locale, "bulkImporting") : t(locale, "bulkImportBtn")}
+                  </button>
+                </form>
+
+                {bulkError && <p className="WA">{bulkError}</p>}
+
+                {bulkResult && (
+                  <div className="bulk-result-box">
+                    <div className="bulk-result-summary">
+                      <span className="AC">{t(locale, "bulkImportedCount", { count: bulkResult.imported.length })}</span>
+                      <span className="TLE">{t(locale, "bulkSkippedCount", { count: bulkResult.skipped.length })}</span>
+                      <span className="WA">{t(locale, "bulkFailedCount", { count: bulkResult.failed.length })}</span>
+                    </div>
+                    {bulkResult.problemset_title && (
+                      <p className="muted" style={{ margin: "6px 0" }}>
+                        {t(locale, "bulkAssignedToPs", { title: bulkResult.problemset_title })}
+                      </p>
+                    )}
+                    {bulkResult.imported.length > 0 && (
+                      <div className="bulk-result-list">
+                        {bulkResult.imported.map((item) => (
+                          <div key={item.id} className="bulk-result-row">
+                            <span className="AC">✓ {item.id} — {item.title}</span>
+                            <span className="submission-meta">
+                              {item.test_count} tests · {item.pdf_count} PDF · {item.image_count} IMG
+                              {item.overwritten ? ` · ${t(locale, "bulkOverwrittenTag")}` : ""}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    {bulkResult.skipped.length > 0 && (
+                      <div className="bulk-result-list">
+                        {bulkResult.skipped.map((s, idx) => (
+                          <div key={`skip-${idx}`} className="bulk-result-row">
+                            <span className="TLE">⊘ {s.folder}</span>
+                            <span className="submission-meta">{s.reason}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    {bulkResult.failed.length > 0 && (
+                      <div className="bulk-result-list">
+                        {bulkResult.failed.map((f, idx) => (
+                          <div key={`fail-${idx}`} className="bulk-result-row">
+                            <span className="WA">✕ {f.folder}</span>
+                            <span className="submission-meta">{f.reason}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </section>
+
+            <section className="panel">
+              <div className="panel-header-row">
+                <div>
+                  <p className="eyebrow">Management</p>
+                  <h2>{t(locale, "manageProblems")}</h2>
+                </div>
+                <span className="badge">{t(locale, "problemsCount", { count: problems.length })}</span>
+              </div>
+              <p className="muted" style={{ marginBottom: 12 }}>{t(locale, "manageDesc")}</p>
+              <div className="management-list">
+                {problems.length === 0 ? (
+                  <p className="muted">{t(locale, "noProblems")}</p>
+                ) : (
+                  problems.map((p) => (
+                    <div
+                      key={p.id}
+                      className={`problem-item ${selectedProblem?.id === p.id ? "active" : ""}`}
+                      onClick={() => void handleSelectProblemInManagement(p.id)}
+                    >
+                      <span>{p.id} - {p.title}</span>
+                      <span className="badge">{t(locale, "testsCount", { count: p.test_count })}</span>
+                    </div>
+                  ))
+                )}
+              </div>
+
+              {selectedProblem && (
+                <div style={{ marginTop: 16 }}>
+                  <hr />
+                  <h3>{t(locale, "selected", { id: selectedProblem.id, title: selectedProblem.title })}</h3>
+                  <div className="edit-problem-block">
+                    <p className="eyebrow">{t(locale, "editProblem")}</p>
+                    <input
+                      type="text"
+                      value={editTitle}
+                      onChange={(e) => setEditTitle(e.target.value)}
+                      placeholder={t(locale, "titlePlaceholder")}
+                    />
+                    <textarea
+                      rows={4}
+                      value={editStatement}
+                      onChange={(e) => setEditStatement(e.target.value)}
+                      placeholder={t(locale, "statementPlaceholder")}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void handleSaveProblem()}
+                      disabled={!editingProblemId}
+                    >
+                      {t(locale, "saveChanges")}
+                    </button>
+                    {editMsg && <p className={editMsg.isError ? "WA" : "AC"}>{editMsg.text}</p>}
+                  </div>
+
+                  <div className="problem-images-block">
+                    <div className="problem-images-header">
+                      <strong>{t(locale, "testsManagement")}</strong>
+                    </div>
+                    <input
+                      type="file"
+                      accept=".zip,.in,.out"
+                      multiple
+                      onChange={(e) => setTestFiles(Array.from(e.target.files || []))}
+                    />
+                    <p className="muted" style={{ marginTop: 6 }}>{t(locale, "testFilesHint")}</p>
+                    {testFiles.length > 0 && (
+                      <p className="muted">{t(locale, "selectedFiles", { count: testFiles.length })}</p>
+                    )}
+                    <label className="checkbox-row">
+                      <input
+                        type="checkbox"
+                        checked={replaceTests}
+                        onChange={(e) => setReplaceTests(e.target.checked)}
+                      />
+                      {t(locale, "replaceTests")}
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => void handleUploadTestsForSelected()}
+                      disabled={testFiles.length === 0 || uploadingTests}
+                    >
+                      {uploadingTests ? t(locale, "uploadingTests") : t(locale, "uploadTests")}
+                    </button>
+                  </div>
+
+                  <div className="problem-images-block">
+                    <div className="problem-images-header">
+                      <strong>{t(locale, "problemImages")}</strong>
+                      <label className={`upload-images-btn ${uploadingImages ? "disabled" : ""}`}>
+                        {uploadingImages ? t(locale, "uploading") : t(locale, "addImage")}
+                        <input type="file" accept="image/*" multiple onChange={handleUploadImagesForSelected} disabled={uploadingImages} hidden />
+                      </label>
+                    </div>
+                    {selectedProblem.images && selectedProblem.images.length > 0 ? (
+                      <div className="asset-list">
+                        {selectedProblem.images.map((img) => (
+                          <a key={img.url} href={img.url} target="_blank" rel="noreferrer" className="pdf-item">
+                            <span className="pdf-icon img-icon">IMG</span>
+                            <span className="pdf-name">{img.name}</span>
+                          </a>
+                        ))}
+                      </div>
+                    ) : <p className="muted">{t(locale, "noImage")}</p>}
+                  </div>
+
+                  <div className="problem-images-block">
+                    <div className="problem-images-header">
+                      <strong>{t(locale, "pdfDocs")}</strong>
+                      <label className={`upload-images-btn ${uploadingPdfs ? "disabled" : ""}`}>
+                        {uploadingPdfs ? t(locale, "uploading") : t(locale, "addPdf")}
+                        <input type="file" accept="application/pdf,.pdf" multiple onChange={handleUploadPdfsForSelected} disabled={uploadingPdfs} hidden />
+                      </label>
+                    </div>
+                    {selectedProblem.pdfs && selectedProblem.pdfs.length > 0 ? (
+                      <div className="asset-list">
+                        {selectedProblem.pdfs.map((pdf) => (
+                          <a key={pdf.url} href={pdf.url} target="_blank" rel="noreferrer" className="pdf-item">
+                            <span className="pdf-icon">PDF</span>
+                            <span className="pdf-name">{pdf.name}</span>
+                          </a>
+                        ))}
+                      </div>
+                    ) : <p className="muted">{t(locale, "noPdf")}</p>}
+                  </div>
+                </div>
+              )}
+            </section>
+              </>
+            )}
+          </>
+        )}
+      </main>
+
+      {passwordModalTarget && (
+        <div className="modal-backdrop" onClick={() => setPasswordModalTarget(null)}>
+          <div className="submission-modal ps-password-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="submission-modal-header">
+              <div>
+                <p className="eyebrow">🔒 {t(locale, "passwordProtected")}</p>
+                <h3>{t(locale, "passwordModalTitle")}</h3>
+              </div>
+              <button
+                type="button"
+                className="modal-close"
+                onClick={() => setPasswordModalTarget(null)}
+              >
+                ✕
+              </button>
+            </div>
+            <form onSubmit={handleUnlockSubmit} className="ps-password-form">
+              <p className="muted" style={{ marginTop: 0 }}>
+                {t(locale, "passwordModalDesc", { title: passwordModalTarget.title })}
+              </p>
+              <input
+                type="password"
+                placeholder={t(locale, "passwordPlaceholder")}
+                value={passwordInput}
+                onChange={(e) => setPasswordInput(e.target.value)}
+                autoFocus
+                required
+              />
+              {passwordError && <p className="WA" style={{ margin: "0 0 8px" }}>{passwordError}</p>}
+              <div className="submission-modal-footer" style={{ padding: "12px 0 0", borderTop: 0, background: "transparent" }}>
+                <button
+                  type="button"
+                  className="modal-secondary"
+                  onClick={() => setPasswordModalTarget(null)}
+                >
+                  {t(locale, "close")}
+                </button>
+                <button type="submit" disabled={unlocking}>
+                  {unlocking ? t(locale, "unlocking") : t(locale, "unlockBtn")}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {viewingSubmission && (
+        <div className="modal-backdrop" onClick={() => setViewingSubmission(null)}>
+          <div className="submission-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="submission-modal-header">
+              <div>
+                <p className="eyebrow">{t(locale, "submissionModalTitle")}</p>
+                <h3>
+                  <span className={`verdict ${viewingSubmission.overall}`}>{viewingSubmission.overall}</span>
+                  <span className="submission-meta"> · {viewingSubmission.language} · {formatDate(locale, viewingSubmission.created_at)}</span>
+                </h3>
+              </div>
+              <button
+                type="button"
+                className="modal-close"
+                onClick={() => setModalCodeVisible((v) => !v)}
+              >
+                {modalCodeVisible ? t(locale, "hideCode") : t(locale, "showCode")}
+              </button>
+              <button type="button" className="modal-close" onClick={() => setViewingSubmission(null)}>✕</button>
+            </div>
+            {modalCodeVisible ? (
+              <CodeViewer code={viewingSubmission.code || ""} language={viewingSubmission.language} />
+            ) : (
+              <p className="muted" style={{ padding: 16 }}>{t(locale, "codeHidden")}</p>
+            )}
+            <div className="submission-modal-footer">
+              <button type="button" className="modal-secondary" onClick={() => setViewingSubmission(null)}>{t(locale, "close")}</button>
+              <button type="button" onClick={handleUseSubmissionCode}>{t(locale, "loadThisCode")}</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

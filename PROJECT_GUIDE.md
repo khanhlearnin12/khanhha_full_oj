@@ -1,0 +1,633 @@
+# PROJECT GUIDE — Local OJ
+
+Tài liệu này mô tả cấu trúc và cách hoạt động của dự án **Local OJ** (gộp `local-oj-ui/` và `local-oj/` thành một workspace dùng cá nhân).
+
+## 1. Tổng quan
+
+- Mục tiêu: tạo bài tập + upload bộ test `.zip` + nộp code để chấm tự động (giống CSES cơ bản).
+- Kiến trúc:
+  - **Frontend** (`local-oj-ui/`): React SPA, gọi API `/api/*`.
+  - **Backend** (`local-oj/`): FastAPI phục vụ API + lưu test + biên dịch/chạy code.
+  - **Dữ liệu** (`local-oj/oj_data/`): lưu metadata bài và cặp test `.in/.out` trên đĩa.
+
+Luồng chính:
+1. Người dùng tạo bài và upload file `.zip` chứa test.
+2. Backend giải nén, tìm các cặp `*.in` / `*.out` trùng tên, lưu vào `oj_data/<problem_id>/tests/`.
+3. Người dùng chọn bài, viết code, bấm Submit.
+4. Backend ghi code ra file tạm, biên dịch (C/C++), chạy từng test với input, so sánh output đã chuẩn hoá, trả verdict.
+
+---
+
+## 2. Cấu trúc thư mục (workspace)
+
+```text
+full_oj/
+├── .gitignore                # cấu hình bỏ qua file tạm/build/venv/oj_data khi push GitHub
+├── README.md                 # chạy nhanh
+├── PROJECT_GUIDE.md          # tài liệu chi tiết (file này)
+├── run.sh                    # chạy 1 lệnh (build frontend nếu cần + start backend)
+├── backgroud_img/            # ảnh nền gốc dùng cho slideshow
+├── local-oj-ui/              # FRONTEND (React + Vite)
+│   ├── index.html
+│   ├── package.json
+│   ├── vite.config.ts
+│   ├── dist/                 # bản build frontend (được backend serve ở single-process mode)
+│   ├── public/
+│   │   └── bg/               # ảnh nền đã copy để Vite serve (/bg/...)
+│   │       ├── icpc_cover.jpeg
+│   │       ├── ICPC-contest.png
+│   │       ├── icpc-logo.png
+│   │       ├── Newsbtye-SOC-11.avif
+│   │       └── Your-paragraph-text.png
+│   └── src/
+│       ├── main.tsx
+│       ├── App.tsx
+│       ├── App.css
+│       ├── index.css
+│       ├── types.ts
+│       ├── CodeEditor.tsx    # editor code có syntax highlight + shortcut Alt+Enter
+│       ├── Snow.tsx          # hiệu ứng tuyết nền
+│       ├── Fireworks.tsx     # pháo hoa khi AC toàn bộ test
+│       ├── BackgroundSlideshow.tsx # đổi ảnh nền mỗi 10s (opacity 0.33)
+│       └── assets/
+└── local-oj/                 # BACKEND (FastAPI)
+    ├── app.py
+    ├── requirements.txt
+    ├── templates/
+    │   └── index.html        # UI cũ (Jinja) dùng trực tiếp qua backend
+    └── oj_data/              # dữ liệu bài + test + problemsets (tạo lúc chạy, gitignored)
+        ├── problemsets.json  # danh sách problemset (title, date_time, end_time, tags, status, hash password, problem_ids)
+        └── <problem_id>/
+            ├── meta.txt
+            ├── statement.txt
+            ├── assets/       # ảnh/PDF đính kèm đề bài (nếu có)
+            │   ├── figure.png
+            │   └── document.pdf
+            ├── submissions/  # lịch sử nộp bài (JSON, mới nhất trước)
+            │   └── <timestamp>.json
+            └── tests/
+                ├── 1.in
+                ├── 1.out
+                └── ...
+```
+
+---
+
+## 3. Frontend (`local-oj-ui/`)
+
+### 3.1. Công nghệ / UI dùng gì
+
+- **Framework UI**: React 19 (`react`, `react-dom`).
+- **Ngôn ngữ**: TypeScript (`~7.x` trong cấu hình hiện tại).
+- **Bundler/dev server**: Vite 8 (`vite`) + plugin `@vitejs/plugin-react`.
+- **Lint**: `oxlint`.
+- **Syntax highlighting**: `prismjs` (highlight cho C/C++/Python trong editor).
+- **Styling**: CSS thuần (`src/App.css`, `src/index.css`), không dùng UI library.
+- **Kiểu giao diện**: 1 trang (single-page) với 2 tab nội dung: **Gym** (giải đề: danh sách bài + đề + code + submit/kết quả + submissions) và **Management** (thêm bài/upload test/ảnh/PDF + quản lý bài). Có **dark/light theme**, **hiệu ứng tuyết** bật/tắt, **background slideshow** (đổi ảnh mỗi 10s, opacity 0.33) và **pháo hoa** khi pass hết test.
+
+### 3.2. Chạy frontend bằng công cụ gì
+
+Cài dependency và chạy dev server:
+
+```bash
+cd local-oj-ui
+npm install
+npm run dev
+```
+
+Các script (trong `package.json`):
+- `npm run dev` — chạy Vite dev server (mặc định `http://localhost:5173`).
+- `npm run build` — type-check (`tsc -b`) rồi build production.
+- `npm run preview` — preview bản build.
+- `npm run lint` — chạy oxlint.
+
+### 3.3. Cấu hình quan trọng
+
+`vite.config.ts` cấu hình proxy:
+- Mọi request tới `/api/*` từ frontend dev server được proxy sang `http://127.0.0.1:8000` (backend FastAPI).
+- Nhờ vậy frontend gọi `fetch("/api/...")` mà không cần cấu hình CORS trong dev.
+
+### 3.4. Các file chính và vai trò
+
+- `src/main.tsx`: entry point, mount React vào `#root`, import `App`.
+- `src/App.tsx`: toàn bộ logic UI + gọi API (state, 2 tab Gym/Management, form upload, submit, lịch sử submission, theme/snow/fireworks).
+- `src/CodeEditor.tsx`: editor code (overlay highlight bằng Prism + textarea), hỗ trợ Tab, auto-indent, tự đóng cặp ngoặc `( [ {` → `() [] {}` (kèm bọc vùng chọn, nhảy qua ngoặc đóng, xoá cặp bằng Backspace, Enter tách dòng giữa ngoặc), `Alt + Enter` để submit.
+- `src/CodeViewer.tsx`: xem code submission dạng read-only có highlight Prism + line numbers.
+- `src/Snow.tsx`: hiệu ứng tuyết canvas (có thể bật/tắt).
+- `src/Fireworks.tsx`: canvas pháo hoa chúc mừng khi `overall === "AC"` và mọi test đều AC (tự tắt sau ~4.5s).
+- `src/BackgroundSlideshow.tsx`: nền fixed gồm 5 ảnh trong `public/bg/`, đổi ảnh mỗi 10s với transition mờ dần, hiển thị opacity `0.33`.
+- `src/types.ts`: định nghĩa type dùng chung với response/request phía UI.
+- `src/i18n.ts`: dictionary + helper đa ngôn ngữ (`vi` / `en` / `zh-TW`), hàm `t(locale, key, vars?)` và `formatDate()`.
+- `src/App.css`: style cho layout 2 tab, dark/light theme, bộ chọn ngôn ngữ, bảng kết quả, màu verdict, editor highlight, gallery ảnh/PDF (bấm "Xem" mới preview), danh sách submission, banner chúc mừng, background slideshow.
+- `src/index.css`: base reset nhỏ cho trang.
+- `public/bg/`: ảnh nền được copy từ thư mục `backgroud_img/` ở root (tên `Your paragraph text.png` đổi thành `Your-paragraph-text.png` để URL an toàn).
+
+### 3.5. Kiểu dữ liệu (frontend)
+
+Định nghĩa trong `src/types.ts`:
+- `Language = "cpp" | "c" | "python"`
+- `Verdict = "AC" | "WA" | "TLE" | "RE" | "CE"`
+- `ProblemAsset { name, url }` (dùng cho cả ảnh và PDF)
+- `ProblemSummary { id, title, test_count, image_count?, pdf_count? }`
+- `ProblemDetail extends ProblemSummary { statement, sample, images?, pdfs? }`
+- `SampleTest { name, input, output }`
+- `TestCaseResult { test, verdict, time_ms, detail }`
+- `SubmissionResponse { overall, compile_error, results, submission_id? }`
+- `SubmissionSummary { id, problem_id, language, time_limit, overall, created_at, code_preview }`
+- `SubmissionDetail extends SubmissionSummary { code, compile_error, results }`
+- `ProblemsetStatus = "not_yet" | "start" | "on_going" | "end_time"`
+- `ProblemsetSummary { id, title, date_time, end_time, tags, status, has_password, problem_count, created_at, problem_ids? }`
+- `ProblemsetDetail extends ProblemsetSummary { locked, problems }`
+
+### 3.6. State & function/hành động cụ thể (trong `App.tsx`)
+
+#### State chính
+- `theme`: theme giao diện (`dark | light`, lưu `localStorage` key `local-oj-theme`).
+- `locale`: ngôn ngữ UI (`vi | en | zh-TW`, lưu `localStorage` key `local-oj-locale`, đồng bộ `document.documentElement.lang`).
+- `snowEnabled`: bật/tắt hiệu ứng tuyết.
+- `view`: tab đang mở (`gym | management`).
+- `showFireworks`: bật/tắt pháo hoa chúc mừng (tự tắt sau 4.5s bằng `useEffect`).
+- `problems`: danh sách bài (`ProblemSummary[]`).
+- `selectedProblem`: bài đang chọn (`ProblemDetail | null`).
+- `expandedAssets`: map `url -> boolean`, quyết định asset ảnh/PDF nào đang mở preview (bấm "Xem/Ẩn" mới render).
+- `problemId/title/statement/zipFile/imageFiles/pdfFiles/uploadMsg/uploadingImages/uploadingPdfs`: state form upload bài + test + ảnh + PDF.
+- `language`, `timeLimit`, `code`, `isSubmitting`, `result`: state Code Place & kết quả chấm.
+- `submissions`: danh sách submission của bài đang chọn (`SubmissionSummary[]`).
+- `selectedSubmissionId`: submission đang xem lại (highlight trong danh sách).
+
+#### Hằng số
+- `CODE_TEMPLATES`: template code mặc định cho `cpp`, `c`, `python` (nạp lại khi đổi bài hoặc đổi ngôn ngữ).
+
+#### Hàm / hành động
+- `fetchProblems()`: `GET /api/problems`, cập nhật `problems`; gọi lúc mount và sau khi upload bài/ảnh/PDF.
+- `fetchSubmissions(problemId)`: `GET /api/problems/{id}/submissions`, cập nhật `submissions`.
+- `handleSelectProblem(id)` (tab Gym):
+  - `GET /api/problems/{id}`
+  - Cập nhật `selectedProblem`, reset `result`/`expandedAssets`/`showFireworks`/`selectedSubmissionId`.
+  - **Reset `code` về `CODE_TEMPLATES[language]`** (code quay về format ban đầu khi đổi sang bài mới).
+  - Load submissions của bài đó, chuyển về tab `gym`.
+- `handleOpenSubmission(id)`: `GET /api/problems/{pid}/submissions/{id}` -> nạp lại `language`, `code`, `time_limit` và kết quả của lần nộp đó vào editor/bảng kết quả.
+- `handleLanguageChange(newLang)`: đổi ngôn ngữ và đặt lại `code` theo template tương ứng.
+- `toggleAsset(url)`: bật/tắt preview của 1 ảnh/PDF trong chi tiết bài.
+- `CodeEditor` xử lý phím trong editor:
+  - `Tab`: chèn 4 dấu cách.
+  - `Enter`: auto-indent theo dòng hiện tại.
+  - `Alt + Enter`: gọi `onSubmitShortcut()` -> `handleCodeSubmit()` nếu không đang chấm.
+- `handleUploadSubmit(e)`: form Management, gửi `FormData` gồm `problem_id`, `title`, `statement`, `zip_file`, nhiều `images` và nhiều `pdf_files` tới `POST /api/problems`; reset form, reload danh sách, tự chọn bài vừa tạo.
+- `handleUploadImagesForSelected(e)` / `handleUploadPdfsForSelected(e)`: gửi `POST /api/problems/{id}/images` hoặc `/pdfs`, refresh chi tiết bài + danh sách.
+- `handleCodeSubmit()`: `POST /api/submit` với `{ problem_id, language, code, time_limit }`; hiển thị kết quả, reload submissions, lưu `submission_id`, bật pháo hoa nếu AC toàn bộ test.
+
+#### Hiển thị kết quả
+- Banner chúc mừng + pháo hoa khi `overall === "AC"`.
+- Nếu `overall === "CE"`: hiển thị `compile_error`.
+- Ngược lại: bảng từng test với `verdict`, `time_ms`, `detail` (màu theo class `.AC/.WA/.RE/.TLE/.CE`).
+- Khối `Submissions`: list các lần nộp (verdict, ngôn ngữ, thời gian). Mỗi item có:
+  - nút **"Xem code"/"Ẩn code"** để mở/đóng code inline đã format + highlight (có nút "Nạp vào editor" và "Ẩn code" bên trong);
+  - nút **"Chi tiết"** mở modal đầy đủ (có thể ẩn/hiện code, nạp code vào editor).
+
+#### Layout theo tab
+- **Gym** (2 bước):
+  1. **Problemsets Lobby**: hiển thị danh sách problemset trước khi vào bài tập (lọc theo tên/tag, status `Not yet / Start / On going / End time`, hiển thị ngày giờ, end time, tags, trạng thái khoá mật khẩu, số bài). Nếu có bài tập chưa gán vào problemset nào sẽ có thẻ **"Bài tập khác (chưa thuộc problemset)"** để truy cập ngay.
+  2. **Workspace trong Problemset**: thanh breadcrumb phía trên (**Quay lại Problemsets**, thông tin problemset, nút **Khoá lại** nếu có mật khẩu); cột trái danh sách bài trong problemset; cột phải đề bài (kèm ảnh/PDF dạng bấm "Xem"), sample, Code Place, kết quả, Submissions.
+- **Management** (2 sub-tab):
+  - **Problemsets**: cột trái form tạo problemset mới (title, id tuỳ chọn, ngày & giờ bắt đầu, end time tuỳ chọn, tags phân cách dấu phẩy, status, password tuỳ chọn, chọn bài tập); cột phải danh sách problemset để chỉnh sửa thông tin, gán/bỏ bài tập, đổi/xoá mật khẩu, hoặc xoá problemset (không xoá bài gốc).
+  - **Problems**: cột trái form "Thêm bài mới" (có dropdown gán vào Problemset tuỳ chọn); cột phải "Quản lý bài tập" (chọn bài, chỉnh sửa tiêu đề/đề, upload thêm/thay thế test, thêm ảnh/PDF).
+
+---
+
+## 4. Backend (`local-oj/`)
+
+### 4.1. Framework / công nghệ
+
+- **Framework**: FastAPI.
+- **Server chạy app**: Uvicorn (ASGI).
+- **Template engine**: Jinja2 (dùng cho UI cũ ở `templates/index.html`).
+- **Upload file**: `python-multipart` (cần cho `UploadFile`/form).
+- **Chấm bài**: dùng `subprocess` để gọi trình biên dịch/chạy (`g++`, `gcc`, `python3`).
+- **Lưu trữ**: filesystem (`oj_data/`), không dùng database.
+
+> Lưu ý: repo hiện chưa có `requirements.txt`/`pyproject.toml`. Cài tối thiểu: `fastapi uvicorn jinja2 python-multipart`.
+
+### 4.2. Chạy backend như thế nào
+
+```bash
+cd local-oj
+python -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+uvicorn app:app --reload --port 8000
+```
+
+- API base: `http://127.0.0.1:8000`
+- UI cũ (Jinja): `http://127.0.0.1:8000/` (fallback khi chưa có frontend build)
+- Nếu đã có `local-oj-ui/dist`, backend sẽ serve luôn frontend React tại `http://127.0.0.1:8000/` (single-process mode).
+
+Chạy 1 lệnh từ root project:
+```bash
+cd /home/elliot/full_oj
+./run.sh
+```
+
+Yêu cầu môi trường để chấm:
+- `g++` (C++17), `gcc` (C17), `python3` có trong PATH.
+- Chạy trên Linux/WSL thuận tiện nhất (code dùng `subprocess` trực tiếp).
+
+### 4.3. Mô hình dữ liệu (API)
+
+Pydantic model:
+- `Submission` (body của `/api/submit`)
+  - `problem_id: str`
+  - `language: str` (`cpp | c | python`)
+  - `code: str`
+  - `time_limit: float = 1.0` (giây)
+
+### 4.4. Cấu trúc lưu trữ bài/test (`oj_data/`)
+
+Mỗi bài là một thư mục `oj_data/<problem_id>/`:
+- `meta.txt`: tên bài (1 dòng/text).
+- `statement.txt`: đề bài (text).
+- `assets/` (tuỳ chọn): ảnh và PDF đính kèm đề bài.
+- `submissions/` (tuỳ chọn): lịch sử nộp, mỗi lần nộp là 1 file `<timestamp>.json` chứa `id`, `problem_id`, `language`, `time_limit`, `code`, `overall`, `compile_error`, `results`, `created_at`. API list chỉ trả metadata + `code_preview` (120 ký tự đầu).
+- `tests/`: chứa các file test.
+
+Quy ước cặp test:
+- `tests/<name>.in`  (input)
+- `tests/<name>.out` (output kỳ vọng)
+- Hai file được ghép cặp theo **cùng stem** (`name`).
+
+Khi upload ZIP:
+- Backend giải nén, chỉ lấy file đuôi `.in` / `.out` (bỏ `__MACOSX`, file ẩn).
+- Chỉ giữ các cặp có đủ cả `.in` và `.out`.
+- Nếu không có cặp hợp lệ -> xoá bài vừa tạo và trả lỗi 400.
+
+### 4.5. API endpoints (chi tiết)
+
+#### `GET /` (HTML)
+- Nếu tồn tại `local-oj-ui/dist/index.html`: trả bản build React (single-process mode), Spa fallback mọi path không phải `/api/*`.
+- Ngược lại trả `templates/index.html` (UI Jinja cũ).
+
+#### `GET /api/problemsets`
+- Trả danh sách problemset công khai (`ProblemsetSummary[]`), không trả `password_hash`/`password_salt`, không lộ `problem_ids` nếu problemset đang đặt mật khẩu.
+
+#### `GET /api/problemsets/manage`
+- Trả đầy đủ danh sách problemset kèm `problem_ids` (vẫn ẩn hash/salt) để phục vụ tab **Management → Problemsets**.
+
+#### `GET /api/problemsets/unassigned`
+- Trả danh sách `ProblemSummary[]` cho các bài tập chưa thuộc problemset nào.
+
+#### `POST /api/problemsets` (JSON)
+- Tạo problemset mới: `{ id?, title, date_time?, end_time?, tags?, status?, password?, problem_ids? }`.
+- `status` hợp lệ: `not_yet | start | on_going | end_time`.
+- `password` (tuỳ chọn) được băm bằng `PBKDF2-HMAC-SHA256` + salt ngẫu nhiên 16 byte; không lưu plaintext.
+
+#### `GET /api/problemsets/{ps_id}`
+- Trả thông tin chi tiết + `locked` + `problems`.
+- Nếu có mật khẩu và chưa gửi header `X-Access-Token` hợp lệ: trả `locked: true` và `problems: []`.
+
+#### `POST /api/problemsets/{ps_id}/unlock` (JSON)
+- Body `{ password }`. Xác thực bằng `hmac.compare_digest`; sai trả `403`, đúng trả `{ ok: true, token, problemset }`. Token lưu trong memory (`UNLOCK_TOKENS`).
+
+#### `PUT /api/problemsets/{ps_id}` (JSON)
+- Cập nhật `title`, `date_time`, `end_time`, `tags`, `status`, `problem_ids`, đổi `password` hoặc `clear_password: true`. Khi đổi/xoá mật khẩu sẽ huỷ các token cũ của problemset đó.
+
+#### `DELETE /api/problemsets/{ps_id}`
+- Xoá problemset khỏi `problemsets.json` (không xoá các thư mục bài tập gốc trong `oj_data/`).
+
+#### `GET /api/problems`
+- Duyệt các thư mục con trong `oj_data/`, trả:
+  ```json
+  [
+    { "id": "1068", "title": "Weird Algorithm", "test_count": 10, "image_count": 2, "pdf_count": 1 }
+  ]
+  ```
+
+#### `POST /api/problems` (multipart/form-data)
+Form fields:
+- `problem_id` (string, sanitize còn `[a-zA-Z0-9_-]`)
+- `title` (string)
+- `statement` (string, optional)
+- `problemset_id` (string, optional — nếu truyền sẽ tự động gán bài mới vào problemset tương ứng)
+- `zip_file` (file `.zip`)
+- `images` (file ảnh, optional, nhiều file; tối đa 10MB/file)
+- `pdf_files` (file PDF, optional, nhiều file; tối đa 20MB/file)
+
+Hành vi: nếu `problem_id` đã tồn tại thì **xoá và tạo lại**. Lưu `meta.txt`, `statement.txt`, asset vào `assets/`, giải nén ZIP lấy các cặp `.in/.out` trùng tên vào `tests/`. Trả:
+```json
+{
+  "id": "1068",
+  "title": "Weird Algorithm",
+  "test_count": 10,
+  "image_count": 1,
+  "pdf_count": 1,
+  "images": [{"name":"figure.png","url":"/api/problems/1068/assets/figure.png"}],
+  "pdfs": [{"name":"statement.pdf","url":"/api/problems/1068/assets/statement.pdf"}]
+}
+```
+Lỗi 400 nếu ID rỗng, ảnh/PDF sai định dạng hoặc quá lớn, ZIP hỏng, hoặc không có cặp `.in/.out` hợp lệ.
+
+#### `GET /api/problems/{problem_id}`
+- Trả metadata + sample test đầu tiên + danh sách ảnh/PDF:
+  ```json
+  {
+    "id": "1068",
+    "title": "Weird Algorithm",
+    "statement": "...",
+    "test_count": 10,
+    "sample": { "name": "1", "input": "...", "output": "..." },
+    "images": [{ "name": "figure.png", "url": "/api/problems/1068/assets/figure.png" }],
+    "pdfs": [{ "name": "statement.pdf", "url": "/api/problems/1068/assets/statement.pdf" }]
+  }
+  ```
+- `sample.input/output` bị cắt tối đa 2000 ký tự; 404 nếu bài không tồn tại.
+
+#### `POST /api/problems/{problem_id}/images` (multipart/form-data)
+- Thêm ảnh vào bài đã có. Field `images` (nhiều file). Trả `{ problem_id, uploaded, images }`.
+
+#### `POST /api/problems/{problem_id}/pdfs` (multipart/form-data)
+- Thêm PDF vào bài đã có. Field `pdf_files` (nhiều file). Trả `{ problem_id, uploaded, pdfs }`.
+
+#### `PUT /api/problems/{problem_id}` (multipart/form-data)
+- Cập nhật `title` / `statement` của bài có sẵn (không xoá tests, assets, submissions).
+- Form fields: `title`, `statement`. Trả `{ id, title, statement }`.
+
+#### `GET /api/problems/{problem_id}/assets/{filename}`
+- Serve ảnh hoặc PDF đính kèm (chỉ cho phép đuôi nằm trong `ALLOWED_ASSET_EXTS`, chặn path traversal).
+
+#### `POST /api/submit` (JSON)
+Body: `{ "problem_id", "language", "code", "time_limit" }`. Trả:
+```json
+{
+  "overall": "AC",
+  "compile_error": null,
+  "results": [{ "test": "1", "verdict": "AC", "time_ms": 3.2, "detail": "" }],
+  "submission_id": "1797754311424"
+}
+```
+- Mọi lần chấm (kể cả CE) đều được lưu vào `submissions/`, kèm `submission_id` trong response.
+
+#### `GET /api/problems/{problem_id}/submissions`
+- Trả `{ "problem_id": "...", "submissions": [SubmissionSummary, ...] }`, sắp xếp mới nhất trước.
+
+#### `GET /api/problems/{problem_id}/submissions/{submission_id}`
+- Trả full `SubmissionDetail` (code + kết quả) để UI nạp lại code cũ.
+
+### 4.6. Cách backend chấm input/output (chi tiết)
+
+#### Chuẩn bị test
+- Lấy tất cả stem có cả `*.in` và `*.out` trong `oj_data/<problem_id>/tests/`.
+- Sắp xếp theo `natural_key` (để `2` đứng trước `10`).
+
+#### Biên dịch / chạy theo ngôn ngữ
+- `cpp`:
+  - ghi code vào `main.cpp`
+  - compile: `g++ -O2 -std=c++17 -Wall main.cpp -o main`
+  - run: `./main`
+- `c`:
+  - ghi code vào `main.c`
+  - compile: `gcc -O2 -std=c17 -Wall main.c -o main`
+  - run: `./main`
+- `python`:
+  - ghi code vào `main.py`
+  - không compile
+  - run: `python3 main.py`
+
+Tất cả chạy trong thư mục tạm (`tempfile.TemporaryDirectory()`), tự xoá sau khi chấm.
+
+#### Chạy từng test case
+Với mỗi test `<stem>`:
+- Input: đọc `tests/<stem>.in` (UTF-8, `errors="replace"`) và truyền vào `stdin` của process.
+- Expected: đọc `tests/<stem>.out`.
+- Chạy bằng `subprocess.run(..., input=in_data, capture_output=True, text=True, timeout=time_limit)`.
+- Đo thời gian bằng `time.perf_counter()` (ms).
+
+Xác định verdict:
+- **TLE**: quá `time_limit` (`subprocess.TimeoutExpired`).
+- **RE**: process return code != 0 (kèm stderr/exit code trong `detail`).
+- **AC/WA**: so sánh stdout của chương trình với output kỳ vọng sau khi chuẩn hoá.
+
+#### Chuẩn hoá output trước khi so sánh (`normalize_output`)
+Để giống judge kiểu CSES cơ bản:
+- Đổi `\r\n` -> `\n`.
+- `rstrip()` từng dòng (bỏ khoảng trắng/tab cuối dòng).
+- Bỏ các dòng trống ở cuối file.
+
+Sau đó so sánh chuỗi bằng nhau tuyệt đối:
+- Bằng nhau -> `AC`
+- Khác nhau -> `WA` (detail hiển thị 300 ký tự đầu của expected/got)
+
+#### Quy tắc overall
+- `overall` bắt đầu là `AC`.
+- Gặp verdict đầu tiên khác `AC` thì khóa `overall` thành verdict đó (nhưng vẫn chạy tiếp các test còn lại).
+- Nếu lỗi biên dịch: trả ngay `overall = CE`.
+
+---
+
+## 5. Lưu ý / giới hạn (quan trọng khi dùng cá nhân)
+
+- **Không sandbox**: code người dùng được chạy trực tiếp trên máy bằng `subprocess` (có thể đọc/xoá file, gọi mạng...). Chỉ dùng cho bản thân/máy tin cậy.
+- **Timeout chỉ cho từng process run**: không giới hạn CPU/RAM/memory; chương trình có thể fork/process con.
+- **Compile timeout**: C/C++ compile giới hạn 10s.
+- **Không có queue/isolate**: nhiều lần submit cùng lúc có thể tranh tài nguyên.
+- **Dữ liệu local**: bài/test nằm trong `local-oj/oj_data/` (nên backup nếu cần).
+- **Upload ZIP replace**: upload cùng `problem_id` sẽ ghi đè bài cũ.
+
+## 6. Ý tưởng mở rộng (nếu cần)
+- Thêm `requirements.txt` / `pyproject.toml` cho backend.
+- Thêm giới hạn memory + sandbox (docker/nsjail/firejail).
+- Hỗ trợ nhiều file test lớn hơn (streaming) và giới hạn kích thước upload.
+- Tách frontend build để backend serve static (deploy 1 cổng).
+
+## update_session
+
+Phần này ghi lại các cập nhật đã làm trong phiên làm việc gần nhất (để lần sau đọc nhanh).
+
+### 1) Gộp chạy dễ hơn (frontend + backend)
+- Đã thêm `run.sh` ở root để chạy 1 lệnh:
+  - tự tạo `local-oj/.venv` nếu chưa có
+  - cài `local-oj/requirements.txt`
+  - build `local-oj-ui` nếu chưa có `dist/index.html`
+  - chạy `uvicorn app:app --host 127.0.0.1 --port 8000`
+- Cập nhật `README.md` để hướng dẫn chạy 1 lệnh và cách chạy dev tách frontend/backend.
+
+### 2) Fix lỗi kết nối frontend ↔ backend (proxy ECONNREFUSED)
+- Vấn đề gặp: Vite proxy `/api` -> `127.0.0.1:8000` nhưng backend chưa chạy => lỗi `ECONNREFUSED /api/problems`.
+- Cách xử lý:
+  - chạy backend trước (hoặc dùng `run.sh`)
+  - thêm CORS trong backend cho `localhost:5173` / `127.0.0.1:5173` để dev ổn định hơn
+  - backend phục vụ luôn frontend build (`local-oj-ui/dist`) khi có build (single-process mode), tránh cần chạy 2 process.
+
+### 3) Backend: thêm tính năng upload hình ảnh/PDF cho đề bài
+- Sửa `local-oj/app.py`:
+  - `POST /api/problems` nhận thêm field `images` (optional, nhiều file) và `pdf_files` (optional, nhiều file PDF).
+  - Thêm `POST /api/problems/{problem_id}/images` để upload thêm ảnh cho bài đã có.
+  - Thêm `POST /api/problems/{problem_id}/pdfs` để upload thêm PDF cho bài đã có.
+  - Thêm `GET /api/problems/{problem_id}/assets/{filename}` để serve ảnh/PDF đính kèm.
+  - `GET /api/problems` trả thêm `image_count`, `pdf_count`.
+  - `GET /api/problems/{problem_id}` trả thêm `images`, `pdfs`.
+- Lưu tài nguyên vào `oj_data/<problem_id>/assets/`.
+- Validate cơ bản:
+  - ảnh: `png/jpg/jpeg/gif/webp/bmp/svg`, tối đa 10MB/ảnh
+  - PDF: `.pdf` (`application/pdf`), tối đa 20MB/file
+  - sanitize tên file, tránh trùng tên
+
+### 4) Frontend: nâng cấp UI + editor + upload ảnh/PDF
+- Cập nhật `local-oj-ui/src/App.tsx`:
+  - thêm **dark/light theme** (toggle trên topbar, lưu `localStorage` key `local-oj-theme`)
+  - thêm **hiệu ứng tuyết** kiểu LeetCode (toggle bật/tắt)
+  - thêm chọn ảnh/PDF khi tạo bài (`accept="image/*"` / `accept="application/pdf,.pdf"`, `multiple`)
+  - nút **"Thêm ảnh"/"Thêm PDF"** và gallery nằm ở tab **Management** (bài đã chọn)
+- Component mới:
+  - `local-oj-ui/src/CodeEditor.tsx`: syntax highlight Prism C/C++/Python, Tab + auto-indent, shortcut `Alt + Enter`
+  - `local-oj-ui/src/Snow.tsx`: canvas snowfall
+  - `local-oj-ui/src/Fireworks.tsx`: canvas pháo hoa
+  - `local-oj-ui/src/BackgroundSlideshow.tsx`: slideshow nền 10s / opacity 0.33
+- Style/types: `App.css` (theme, editor, asset preview, tabs, banner, fireworks, nền), `types.ts` (`ProblemAsset`, `image_count/pdf_count`, `images/pdfs`, submission types).
+
+### 5) Preview asset theo kiểu bấm mới xem
+- Ảnh và PDF trong trang Gym không auto-render nội dung nữa.
+- Mỗi asset là thẻ `asset-card` với nút **Xem/Ẩn** (`expandedAssets[url]`); chỉ khi mở mới render `<img>` / `<iframe>`.
+- Vẫn có link **"Mở tab mới"** cho từng file.
+
+### 6) Phân chia nội dung Gym / Management + pháo hoa
+- Thanh tab trên đầu trang: **Gym** (giải đề) và **Management** (thêm bài riêng, quản lý bài).
+- Header đổi thành `LOCAL OJ` + phụ đề `Gym luyện thuật toán · Management quản lý đề`.
+- Khi submit xong mà `overall === "AC"` và mọi test đều `AC`: bật `Fireworks` + banner "🎉 Chúc mừng!..." (tự tắt sau 4.5s).
+
+### 7) Background slideshow
+- Copy 5 ảnh từ `backgroud_img/` vào `local-oj-ui/public/bg/` (`Your paragraph text.png` -> `Your-paragraph-text.png`).
+- `BackgroundSlideshow.tsx`: đổi ảnh mỗi `10000ms`, opacity ảnh active `0.33`, fade 900ms, có overlay nhẹ; nội dung/header nằm trên nền (`z-index`).
+- Kiểm tra: `GET /bg/icpc_cover.jpeg` trả `200`.
+
+### 8) Shortcut Alt + Enter
+- `CodeEditor.tsx`: nhận `onSubmitShortcut`, bắt `e.altKey && e.key === "Enter"` -> `preventDefault()` + gọi callback (không chèn dòng mới).
+- `App.tsx`: callback gọi `handleCodeSubmit()` khi `!isSubmitting`; thêm hint `Alt + Enter để submit` dưới editor.
+
+### 9) Lịch sử Submission + reset code khi đổi bài
+- Backend `local-oj/app.py`:
+  - thêm `import json`; hàm `save_submission()` lưu mỗi lần chấm thành `oj_data/<problem_id>/submissions/<timestamp>.json` (cả trường hợp CE).
+  - `load_submissions()` trả metadata mới nhất trước + `code_preview` 120 ký tự.
+  - Mọi response `/api/submit` đều kèm `submission_id`.
+  - Thêm `GET /api/problems/{problem_id}/submissions` và `GET /api/problems/{problem_id}/submissions/{submission_id}`.
+- Frontend:
+  - `types.ts`: thêm `SubmissionSummary`, `SubmissionDetail`, `submission_id?`.
+  - `App.tsx`: state `submissions`, `selectedSubmissionId`; `fetchSubmissions()` sau khi submit và khi chọn bài; khối **Submissions** trong Gym (bấm 1 item -> `handleOpenSubmission` nạp lại language/code/time_limit/results).
+  - **`handleSelectProblem()` đặt lại `code = CODE_TEMPLATES[language]`** và clear `result`/`selectedSubmissionId` -> sang bài mới là code về format ban đầu.
+  - `App.css`: style danh sách submission (item active, meta, preview code).
+
+### 10) Kiểm tra đã thực hiện
+- `python3 -m py_compile local-oj/app.py` (pass).
+- `npm --prefix local-oj-ui run build` (pass, sau mỗi thay đổi).
+- Test API thực tế:
+  - `GET /api/problems` OK (có `image_count`, `pdf_count`)
+  - `POST /api/problems/{id}/images`, `/pdfs` OK
+  - `GET /api/problems/{id}` trả `images`/`pdfs` OK
+  - `GET /api/problems/{id}/assets/<file>` trả ảnh/PDF OK (`200`)
+  - `POST /api/submit` trả `submission_id`; `GET .../submissions` và `GET .../submissions/{id}` trả đúng lịch sử (dữ liệu test đã dọn sau khi kiểm tra).
+
+### 11) Ghi chú vận hành
+- Nếu frontend báo `ECONNREFUSED 127.0.0.1:8000`: backend chưa chạy.
+- Nếu chạy single-process (`./run.sh`) thì mở `http://127.0.0.1:8000`; mọi thay đổi frontend cần `npm --prefix local-oj-ui run build` rồi refresh (backend serve `dist`).
+- Nếu dev Vite (`npm run dev`) thì mở `http://localhost:5173` và vẫn cần backend port `8000`.
+- Ảnh/PDF lưu local trong `local-oj/oj_data/<problem_id>/assets/`; submission lưu trong `.../submissions/` (chưa có UI xóa riêng).
+- Upload lại cùng `problem_id` sẽ **xoá cả thư mục bài** (kể cả assets/submissions cũ).
+
+### 12) Fix format code ở phần Submission + nút Xem code
+- Backend: `code_preview` giữ lại tối đa 10 dòng / 600 ký tự (thay vì cắt phẳng 120 ký tự một dòng).
+- `local-oj-ui/src/CodeViewer.tsx` (mới): hiển thị code submission chế độ read-only, highlight Prism theo ngôn ngữ, có cột số dòng.
+- `local-oj-ui/src/App.tsx`:
+  - state `viewingSubmission`, `viewingSubmissionId`.
+  - mỗi submission là 1 item có nút **"Xem code"** (thay vì bấm cả item để nạp thẳng vào editor).
+  - modal xem code: header verdict/ngôn ngữ/thời gian, vùng code scroll được, 2 nút **Đóng** và **Nạp code này vào editor**.
+  - đổi bài mới cũng đóng modal đang mở.
+- `local-oj-ui/src/App.css`: style preview `white-space: pre-wrap` (giữ xuống dòng), nút "Xem code", backdrop/modal, code viewer (gutter + code).
+- Kiểm tra: `python3 -m py_compile local-oj/app.py` OK; `npm --prefix local-oj-ui run build` OK; test `POST /api/submit` + `GET .../submissions` trả `code_preview` có `\n` (dữ liệu test đã dọn).
+
+### 13) Xem/ẩn code trong Submission
+- Thêm state `expandedSubmissionCodes`, `submissionCodeCache`, `loadingSubmissionCodeId`, `modalCodeVisible`.
+- Mỗi submission item có nút **"Xem code" / "Ẩn code"**: khi xem thì fetch full chi tiết (cache lại) và render `CodeViewer` ngay dưới item; khi ẩn thì gỡ code block đi.
+- Thêm nút **"Chi tiết"** để mở modal như cũ; trong modal cũng có nút **"Ẩn code" / "Hiện code"** (hiện placeholder "Code đã được ẩn.").
+- Đổi bài mới reset toàn bộ trạng thái xem/ẩn + cache submission.
+- `App.css`: style khối code inline (border, header actions, max-height 320px, scroll) và nút ẩn/hiện.
+- Kiểm tra: `npm --prefix local-oj-ui run build` OK (không đổi backend, chỉ cần refresh trang).
+
+### 14) Đa ngôn ngữ UI (Việt / Anh / Trung phồn thể)
+- Thêm `local-oj-ui/src/i18n.ts`:
+  - `Locale = "vi" | "en" | "zh-TW"`, nhãn nút `VI / EN / 繁中`.
+  - Dictionary đầy đủ cho 3 ngôn ngữ (header, tab, form, submit, kết quả, submission, modal, thông báo upload...).
+  - `t(locale, key, vars?)` thay biến `{count}`, `{id}`, `{name}`...; `formatDate(locale, ts)` theo `vi-VN / en-US / zh-TW`.
+  - `getInitialLocale()` đọc `localStorage` (`local-oj-locale`), mặc định `vi`.
+- `App.tsx`: state `locale`, effect lưu localStorage + set `lang`, bộ chọn ngôn ngữ trên topbar; mọi chuỗi hiển thị và thông báo động dùng `t(locale, ...)` (backend trả lỗi được thay bằng message đã dịch).
+- `App.css`: style `.locale-switcher` / `.locale-btn` (nút active dùng màu accent).
+- Kiểm tra: `npm --prefix local-oj-ui run build` OK; không đổi backend, chỉ cần refresh trang.
+
+### 15) Chỉnh sửa bài trực tiếp trong Management
+- Vấn đề: clicking bài trong danh sách Management gọi `handleSelectProblem()` -> tự `setView("gym")`, làm người dùng bị nhảy sang trang giải đề.
+- Backend: thêm `PUT /api/problems/{problem_id}` (Form `title`, `statement`) ghi đè `meta.txt` / `statement.txt`, giữ nguyên tests/assets/submissions.
+- Frontend:
+  - Thêm `handleSelectProblemInManagement(id)`: tải chi tiết bài, nạp `editTitle`/`editStatement`, reset trạng thái submit/submission nhưng **không đổi `view`**.
+  - Danh sách bài trong tab Management dùng handler mới. Upload ảnh/PDF cũng dùng handler này nên không còn nhảy sang Gym.
+  - Khu vực "Đang chọn" thay đoạn statement tĩnh bằng form **Chỉnh sửa bài tập** (input tiêu đề + textarea đề + nút **Lưu thay đổi**); gọi `handleSaveProblem()` -> `PUT`, cập nhật `selectedProblem`, `problems`, hiển thị thông báo `editMsg`.
+  - State mới: `editingProblemId`, `editTitle`, `editStatement`, `editMsg`.
+  - i18n thêm keys `editProblem`, `saveChanges`, `savedChanges`, `saveError`; cập nhật `manageDesc` cho 3 ngôn ngữ.
+- `App.css`: style `.edit-problem-block`.
+- Kiểm tra: `python3 -m py_compile local-oj/app.py` OK; `npm --prefix local-oj-ui run build` OK; test API tạo bài tạm -> `PUT` đổi title/statement -> `GET` trả giá trị mới -> xoá bài tạm.
+
+### 16) Thêm `.gitignore`, tự đóng cặp ngoặc ở CodeEditor, và tính năng Problemset (Backend + Frontend)
+- **`.gitignore` (root)**:
+  - Thêm cấu hình chuẩn để push GitHub: bỏ qua `.venv/`, `__pycache__/`, `node_modules/`, `local-oj-ui/dist/`, `local-oj/oj_data/` (dữ liệu bài, test, submissions, `problemsets.json`), `.env`, file log, metadata OS/WSL (`*:Zone.Identifier`, `.DS_Store`, `Thumbs.db`), cấu hình IDE.
+- **Tự đóng cặp ngoặc trong `local-oj-ui/src/CodeEditor.tsx`**:
+  - Gõ `(`, `[`, `{` tự động chèn `()`, `[]`, `{}` và đặt con trỏ ở giữa (nếu đang bôi đen đoạn text sẽ bọc text đó trong cặp ngoặc).
+  - Gõ `)`, `]`, `}` khi ký tự kế tiếp trùng sẽ nhảy con trỏ qua thay vì chèn trùng.
+  - Bấm `Backspace` giữa cặp rỗng `(|)`, `[|]`, `{|}` sẽ xoá cả hai ký tự.
+  - Bấm `Enter` giữa cặp ngoặc khớp sẽ tự tách thành 3 dòng có thụt lề ở giữa.
+  - Dùng `pendingSelectionRef` + `useLayoutEffect` để giữ vị trí con trỏ ổn định khi gõ nhanh.
+- **Backend `local-oj/app.py` — Problemsets**:
+  - Lưu dữ liệu tại `local-oj/oj_data/problemsets.json` (tự động gitignored, ghi atomic qua file `.tmp`).
+  - Hỗ trợ đầy đủ trường: `title`, `date_time` (ngày & giờ bắt đầu), `end_time` (tuỳ chọn), `tags`, `status` (`not_yet | start | on_going | end_time`), `password` (tuỳ chọn, hash PBKDF2-HMAC-SHA256 + salt ngẫu nhiên, xác thực `hmac.compare_digest`), `problem_ids`.
+  - Thêm các endpoint: `GET /api/problemsets`, `GET /api/problemsets/manage`, `GET /api/problemsets/unassigned`, `POST /api/problemsets`, `GET /api/problemsets/{ps_id}`, `POST /api/problemsets/{ps_id}/unlock`, `PUT /api/problemsets/{ps_id}`, `DELETE /api/problemsets/{ps_id}`.
+  - Mở rộng `POST /api/problems` nhận thêm `problemset_id` (tuỳ chọn) để gán trực tiếp bài mới vào problemset.
+  - `list_problems()` và `existing_problem_ids()` bỏ qua thư mục bắt đầu bằng `_` hoặc `.`.
+- **Frontend (`types.ts`, `i18n.ts`, `App.tsx`, `App.css`)**:
+  - Gym hiển thị **Problemsets Lobby** trước khi đi vào bài tập, có tìm kiếm theo tên/tag, lọc theo `status` và `tag`, hiển thị badge status màu riêng, lịch bắt đầu/kết thúc, tags, icon khoá mật khẩu, và thẻ bài tập chưa phân loại (`unassigned`) để giữ tương thích với các bài cũ (`1`, `494`, `11541`, `11636`).
+  - Click problemset có mật khẩu mở modal nhập mật khẩu; token mở khoá lưu trong `sessionStorage` (`local-oj-ps-tokens`) và có nút **Khoá lại** trong thanh breadcrumb.
+  - Tab **Management** tách 2 sub-tab: **Problemsets** (tạo/sửa/xoá problemset, gán bài bằng checkbox, đổi/xoá mật khẩu) và **Problems** (giao diện cũ + dropdown gán Problemset tuỳ chọn khi thêm bài).
+  - Bổ sung đầy đủ key đa ngôn ngữ (`vi` / `en` / `zh-TW`) trong `src/i18n.ts`.
+- **Kiểm tra**:
+  - `python3 -m py_compile local-oj/app.py` (pass).
+  - `npm --prefix local-oj-ui run build` (pass, `tsc -b && vite build`).
+  - `npm --prefix local-oj-ui run lint` (0 errors, 1 warning sẵn có `set-state-in-effect` trong `App.tsx`).
+  - Test luồng API Problemset end-to-end (list, unassigned, create có password, verify ẩn hash/salt, locked 403 khi sai mật khẩu, unlock lấy token, đọc bài khi đúng token, update status/tags/clear_password, validate status sai 400, delete không xoá bài gốc) — tất cả đều pass và dữ liệu tạm đã được dọn sạch.
+  - Kiểm tra thứ tự route FastAPI: `/api/problemsets/manage` và `/api/problemsets/unassigned` đứng trước `/api/problemsets/{ps_id}`.
+
+### problem_meet
+
+Tổng hợp các lỗi/vấn đề thực tế đã gặp và cách xử lý để lần sau tra cứu nhanh:
+
+#### 1) Submission `View code` bị lệch/cắt dòng (khung thấy ~15 dòng, cuộn lên tới 29 dòng)
+- **Hiện tượng**: Khi mở code submission (đặc biệt inline với `max-height: 320px`), khung hiển thị khoảng ~15 dòng (`320 / 20 ≈ 15`), còn phần số dòng (gutter) cuộn đến dòng 29 (vd. bài `494` có đúng 29 dòng code thực tế trong JSON), dễ bị 2 thanh cuộn chồng nhau hoặc lệch 1px / mất nền & đường kẻ ở gutter khi cuộn xuống.
+- **Nguyên nhân**:
+  1. Rule CSS toàn cục `pre` (`overflow-x: auto`, `border: 1px solid var(--border)`, `padding: 10px`, `background`, `border-radius`) áp lên `.code-viewer-code`. Theo CSS Overflow, `overflow-x: auto` tự kéo theo `overflow-y: auto`, biến `<pre>` thành vùng cuộn riêng bên trong `.code-viewer` và làm lệch chiều cao/đường viền so với `.code-viewer-gutter`.
+  2. `.code-viewer` dùng `display: flex` trực tiếp kèm `max-height: 320px`, khiến chiều cao flex item bị giới hạn theo `max-height` khi cuộn sâu hơn khung nhìn.
+  3. `CodeViewer.tsx` luôn nối thêm `+ "\n"` vào cuối `highlighted` và chưa chuẩn hoá `\r\n`, cũng chưa ép `<code>` kế thừa `font-family`/`font-size`/`line-height: 20px` giống gutter.
+- **Cách fix**:
+  - `local-oj-ui/src/CodeViewer.tsx`:
+    - Chuẩn hoá `\r\n` / `\r` về `\n` trước khi highlight và đếm `lineCount`.
+    - Bỏ việc luôn cộng thêm `"\n"`; chỉ thêm `" "` nếu chuỗi kết thúc bằng `"\n"` để trình duyệt render đúng dòng trống cuối khớp 1:1 với `lineCount`.
+    - Bọc gutter + `<pre>` trong `.code-viewer-inner` để `.code-viewer` là **một vùng cuộn duy nhất** (cả ngang và dọc).
+  - `local-oj-ui/src/App.css`:
+    - Reset `border: 0`, `border-radius: 0`, `background: transparent`, `overflow: visible` trên `.code-viewer-code` và ép `code` dùng `display: block; font-family: inherit; font-size: inherit; line-height: inherit;`.
+    - Đặt `.code-viewer-inner` có `display: flex; align-items: stretch; min-width: 100%; width: max-content; min-height: 100%;` để nền và đường kẻ dọc giữa gutter/code chạy đủ tới dòng cuối cùng.
+    - Đặt `.code-viewer-gutter` có `position: sticky; left: 0; background: var(--panel-2);` và từng `span` cao cố định `20px` để số dòng luôn ghim khi cuộn ngang và khớp từng dòng code.
+- **Kiểm tra**: `npm --prefix local-oj-ui run build` (pass) và `npm --prefix local-oj-ui run lint` (pass).
+
+#### 2) Frontend báo lỗi `ECONNREFUSED /api/problems` (proxy Vite)
+- **Nguyên nhân**: Vite proxy `/api` → `http://127.0.0.1:8000` nhưng backend FastAPI chưa chạy.
+- **Cách fix**: Chạy `./run.sh` (single-process mode: backend serve luôn `local-oj-ui/dist`) hoặc chạy backend port `8000` trước khi `npm run dev`.
+
+#### 3) Click bài trong tab Management bị nhảy sang tab Gym
+- **Nguyên nhân**: Dùng chung handler `handleSelectProblem()` vốn gọi `setView("gym")`.
+- **Cách fix**: Tách riêng `handleSelectProblemInManagement(id)` giữ nguyên tab Management và cho sửa trực tiếp qua `PUT /api/problems/{problem_id}`.
+
+#### 4) Lưu ý dữ liệu `local-oj/oj_data/` và token mật khẩu Problemset
+- `local-oj/oj_data/` (gồm `problemsets.json`, bài tập, test, ảnh/PDF, submissions) đã được đưa vào `.gitignore` nên không bị push lên GitHub.
+- `UNLOCK_TOKENS` của problemset có mật khẩu được lưu trong memory của backend, nên khi restart backend sẽ cần nhập lại mật khẩu để mở khoá.

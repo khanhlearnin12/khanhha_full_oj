@@ -1,0 +1,44 @@
+# Git & metadata
+.git
+.gitignore
+.github
+*:Zone.Identifier
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Python environments & caches
+.venv
+venv
+env
+**/__pycache__
+*.py[cod]
+*$py.class
+.pytest_cache
+.mypy_cache
+.ruff_cache
+
+# Node / Frontend build caches
+local-oj-ui/node_modules
+local-oj-ui/dist
+local-oj-ui/dist-ssr
+*.log
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+
+# Runtime data (mount as a Docker volume instead of baking into image)
+local-oj/oj_data
+
+# Secrets & local env
+.env
+.env.*
+!.env.example
+
+# Editor configs & docs
+.vscode
+.idea
+*.swp
+*.swo
+tmp
+*.tmp
