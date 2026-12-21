@@ -14,6 +14,7 @@ import type {
   ProblemsetStatus,
   ProblemsetSummary,
   SubmissionDetail,
+  SubmissionListResponse,
   SubmissionSummary,
   SubmissionResponse,
 } from "./types";
@@ -32,6 +33,18 @@ function getStatusLabel(locale: Locale, status: ProblemsetStatus): string {
     case "end_time":
       return t(locale, "statusEndTime");
   }
+}
+
+function isProblemsetUnlocked(
+  ps: ProblemsetSummary,
+  tokens: Record<string, string>,
+  reunlocked: Record<string, boolean>,
+): boolean {
+  if (!ps.has_password) return true;
+  if (!tokens[ps.id]) return false;
+  // Sau khi end, token cũ vô hiệu: chỉ token cấp lại bằng mật khẩu mới mở được.
+  if (ps.status === "end_time" && !reunlocked[ps.id]) return false;
+  return true;
 }
 
 function formatSchedule(locale: Locale, value: string): string {
@@ -56,6 +69,42 @@ function loadSavedTokens(): Record<string, string> {
     return parsed && typeof parsed === "object" ? parsed : {};
   } catch {
     return {};
+  }
+}
+
+// Cookie lưu trạng thái phiên của người dùng để reload vẫn giữ problemset/bài đang mở.
+const SESSION_COOKIE = "local-oj-session";
+
+type SavedSession = {
+  activeProblemsetId?: string | null;
+  activeUnassigned?: boolean;
+  selectedProblemId?: string | null;
+  view?: ViewMode;
+  unlockedTokens?: Record<string, string>;
+  reunlockedPsIds?: Record<string, boolean>;
+  submissionsVisible?: boolean;
+};
+
+function readSessionCookie(): SavedSession {
+  try {
+    const entry = document.cookie
+      .split(";")
+      .map((part) => part.trim())
+      .find((part) => part.startsWith(`${SESSION_COOKIE}=`));
+    if (!entry) return {};
+    const parsed = JSON.parse(decodeURIComponent(entry.slice(SESSION_COOKIE.length + 1)));
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeSessionCookie(state: SavedSession): void {
+  try {
+    const maxAge = 7 * 24 * 60 * 60;
+    document.cookie = `${SESSION_COOKIE}=${encodeURIComponent(JSON.stringify(state))}; path=/; max-age=${maxAge}; SameSite=Lax`;
+  } catch {
+    // ignore storage errors
   }
 }
 
@@ -111,7 +160,14 @@ export default function App() {
   const [unassignedProblems, setUnassignedProblems] = useState<ProblemSummary[]>([]);
   const [activeProblemset, setActiveProblemset] = useState<ProblemsetDetail | null>(null);
   const [activeUnassignedMode, setActiveUnassignedMode] = useState<boolean>(false);
-  const [unlockedTokens, setUnlockedTokens] = useState<Record<string, string>>(loadSavedTokens);
+  const [unlockedTokens, setUnlockedTokens] = useState<Record<string, string>>(() => ({
+    ...loadSavedTokens(),
+    ...(readSessionCookie().unlockedTokens || {}),
+  }));
+  const [reunlockedPsIds, setReunlockedPsIds] = useState<Record<string, boolean>>(
+    () => readSessionCookie().reunlockedPsIds || {},
+  );
+  const [sessionRestored, setSessionRestored] = useState<boolean>(false);
   const [psSearch, setPsSearch] = useState<string>("");
   const [psStatusFilter, setPsStatusFilter] = useState<"all" | ProblemsetStatus>("all");
   const [psTagFilter, setPsTagFilter] = useState<string>("");
@@ -175,6 +231,14 @@ export default function App() {
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [result, setResult] = useState<SubmissionResponse | null>(null);
   const [submissions, setSubmissions] = useState<SubmissionSummary[]>([]);
+  const [submissionsVisible, setSubmissionsVisible] = useState<boolean>(
+    () => readSessionCookie().submissionsVisible !== false,
+  );
+  const [currentUnlocked, setCurrentUnlocked] = useState<boolean>(true);
+  const [hiddenCurrentCount, setHiddenCurrentCount] = useState<number>(0);
+  const [reviewLocked, setReviewLocked] = useState<boolean>(false);
+  const [reviewAcCount, setReviewAcCount] = useState<number>(0);
+  const [latestAcAt, setLatestAcAt] = useState<number | null>(null);
   const [selectedSubmissionId, setSelectedSubmissionId] = useState<string | null>(null);
   const [viewingSubmission, setViewingSubmission] = useState<SubmissionDetail | null>(null);
   const [viewingSubmissionId, setViewingSubmissionId] = useState<string | null>(null);
@@ -223,12 +287,14 @@ export default function App() {
     }
   };
 
-  const fetchProblemsets = async () => {
+  const fetchProblemsets = async (): Promise<ProblemsetSummary[]> => {
     const res = await fetch("/api/problemsets");
     if (res.ok) {
       const data: ProblemsetSummary[] = await res.json();
       setProblemsets(data);
+      return data;
     }
+    return [];
   };
 
   const fetchManageProblemsets = async () => {
@@ -247,28 +313,58 @@ export default function App() {
     }
   };
 
-  const refreshAllData = async () => {
-    await Promise.all([
+  const refreshAllData = async (): Promise<ProblemsetSummary[]> => {
+    const [, psets] = await Promise.all([
       fetchProblems(),
       fetchProblemsets(),
       fetchManageProblemsets(),
       fetchUnassignedProblems(),
     ]);
+    return psets;
   };
 
-  const fetchSubmissions = async (problemId: string) => {
-    const res = await fetch(`/api/problems/${problemId}/submissions`);
+  const fetchSubmissions = async (problemId: string, problemsetId?: string) => {
+    const query = problemsetId ? `?problemset_id=${encodeURIComponent(problemsetId)}` : "";
+    const res = await fetch(`/api/problems/${problemId}/submissions${query}`);
     if (res.ok) {
-      const data = await res.json();
+      const data: SubmissionListResponse = await res.json();
       setSubmissions(data.submissions || []);
+      setCurrentUnlocked(data.current_unlocked !== false);
+      setHiddenCurrentCount(data.hidden_current_count || 0);
+      setReviewLocked(data.review_locked === true);
+      setReviewAcCount(data.review_ac_count || 0);
+      setLatestAcAt(data.latest_ac_at ?? null);
     } else {
       setSubmissions([]);
+      setCurrentUnlocked(true);
+      setHiddenCurrentCount(0);
+      setReviewLocked(false);
+      setReviewAcCount(0);
+      setLatestAcAt(null);
     }
   };
 
   useEffect(() => {
-    void refreshAllData();
-  }, []);
+    if (!sessionRestored) return;
+    writeSessionCookie({
+      activeProblemsetId: activeProblemset?.id ?? null,
+      activeUnassigned: activeUnassignedMode,
+      selectedProblemId: selectedProblem?.id ?? null,
+      view,
+      unlockedTokens,
+      reunlockedPsIds,
+      submissionsVisible,
+    });
+  }, [
+    sessionRestored,
+    activeProblemset,
+    activeUnassignedMode,
+    selectedProblem,
+    view,
+    unlockedTokens,
+    reunlockedPsIds,
+    submissionsVisible,
+  ]);
 
   const resetActiveProblemState = () => {
     setSelectedProblem(null);
@@ -280,6 +376,11 @@ export default function App() {
     setExpandedSubmissionCodes({});
     setSubmissionCodeCache({});
     setSubmissions([]);
+    setCurrentUnlocked(true);
+    setHiddenCurrentCount(0);
+    setReviewLocked(false);
+    setReviewAcCount(0);
+    setLatestAcAt(null);
   };
 
   const handleBackToProblemsets = () => {
@@ -301,6 +402,9 @@ export default function App() {
       return "locked";
     }
     setActiveProblemset(data);
+    if (data.unlocked_after_end) {
+      setReunlockedPsIds((prev) => ({ ...prev, [ps.id]: true }));
+    }
     setActiveUnassignedMode(false);
     resetActiveProblemState();
     setView("gym");
@@ -310,10 +414,11 @@ export default function App() {
   const handleEnterProblemset = async (ps: ProblemsetSummary) => {
     if (ps.has_password) {
       const existingToken = unlockedTokens[ps.id];
-      if (!existingToken) {
+      const needsPassword = !existingToken || !isProblemsetUnlocked(ps, unlockedTokens, reunlockedPsIds);
+      if (needsPassword) {
         setPasswordModalTarget(ps);
         setPasswordInput("");
-        setPasswordError("");
+        setPasswordError(ps.status === "end_time" ? t(locale, "endedLockedNotice") : "");
         return;
       }
       const outcome = await loadProblemsetWithToken(ps, existingToken);
@@ -323,9 +428,14 @@ export default function App() {
           delete next[ps.id];
           return next;
         });
+        setReunlockedPsIds((prev) => {
+          const next = { ...prev };
+          delete next[ps.id];
+          return next;
+        });
         setPasswordModalTarget(ps);
         setPasswordInput("");
-        setPasswordError("");
+        setPasswordError(t(locale, "endedLockedNotice"));
       }
       return;
     }
@@ -341,6 +451,11 @@ export default function App() {
 
   const handleLockProblemset = (psId: string) => {
     setUnlockedTokens((prev) => {
+      const next = { ...prev };
+      delete next[psId];
+      return next;
+    });
+    setReunlockedPsIds((prev) => {
       const next = { ...prev };
       delete next[psId];
       return next;
@@ -368,6 +483,9 @@ export default function App() {
       const target = passwordModalTarget;
       if (token) {
         setUnlockedTokens((prev) => ({ ...prev, [target.id]: token }));
+      }
+      if (data.reunlocked || target.status === "end_time") {
+        setReunlockedPsIds((prev) => ({ ...prev, [target.id]: true }));
       }
       setPasswordModalTarget(null);
       setPasswordInput("");
@@ -426,7 +544,7 @@ export default function App() {
     setEditPsDateTime(ps.date_time || "");
     setEditPsEndTime(ps.end_time || "");
     setEditPsTags((ps.tags || []).join(", "));
-    setEditPsStatus(ps.status || "not_yet");
+    setEditPsStatus(ps.manual_status || ps.status || "not_yet");
     setEditPsPassword("");
     setEditPsClearPassword(false);
     setEditPsProblemIds(ps.problem_ids ? [...ps.problem_ids] : []);
@@ -455,22 +573,35 @@ export default function App() {
       setEditPsMsg({ text: data.detail || t(locale, "problemsetError"), isError: true });
       return;
     }
-    // Clear cached unlock token if password changed or cleared
-    if (editPsClearPassword || editPsPassword.trim()) {
+    // Đổi mật khẩu hoặc chuyển sang end_time thì token cũ không còn dùng được.
+    const passwordChanged = editPsClearPassword || !!editPsPassword.trim();
+    const previous = manageProblemsets.find((item) => item.id === editingPsId);
+    const becameEnd = editPsStatus === "end_time"
+      && (previous?.manual_status || previous?.status) !== "end_time";
+    if (passwordChanged || becameEnd) {
       setUnlockedTokens((prev) => {
         const next = { ...prev };
         delete next[editingPsId];
         return next;
       });
+      setReunlockedPsIds((prev) => {
+        const next = { ...prev };
+        delete next[editingPsId];
+        return next;
+      });
       if (activeProblemset?.id === editingPsId) {
-        setActiveProblemset(null);
+        handleBackToProblemsets();
       }
     }
     setEditPsPassword("");
     setEditPsClearPassword(false);
     await refreshAllData();
     // Keep active problemset sidebar synced if unlocked
-    if (activeProblemset?.id === editingPsId && !editPsClearPassword && !editPsPassword.trim()) {
+    if (
+      activeProblemset?.id === editingPsId
+      && !passwordChanged
+      && !becameEnd
+    ) {
       await loadProblemsetWithToken(data, unlockedTokens[editingPsId]);
     }
     setEditPsMsg({ text: t(locale, "updatedProblemset", { title: data.title }), isError: false });
@@ -487,6 +618,11 @@ export default function App() {
     if (editingPsId === ps.id) setEditingPsId(null);
     if (activeProblemset?.id === ps.id) handleBackToProblemsets();
     setUnlockedTokens((prev) => {
+      const next = { ...prev };
+      delete next[ps.id];
+      return next;
+    });
+    setReunlockedPsIds((prev) => {
       const next = { ...prev };
       delete next[ps.id];
       return next;
@@ -512,7 +648,7 @@ export default function App() {
       setViewingSubmission(null);
       setExpandedSubmissionCodes({});
       setSubmissionCodeCache({});
-      await fetchSubmissions(id);
+      await fetchSubmissions(id, activeProblemset?.id || "");
     }
   };
 
@@ -600,7 +736,8 @@ export default function App() {
     if (!selectedProblem) return null;
     const cached = submissionCodeCache[submissionId];
     if (cached) return cached;
-    const res = await fetch(`/api/problems/${selectedProblem.id}/submissions/${submissionId}`);
+    const query = activeProblemset ? `?problemset_id=${encodeURIComponent(activeProblemset.id)}` : "";
+    const res = await fetch(`/api/problems/${selectedProblem.id}/submissions/${submissionId}${query}`);
     if (!res.ok) return null;
     const data: SubmissionDetail = await res.json();
     setSubmissionCodeCache((prev) => ({ ...prev, [submissionId]: data }));
@@ -836,6 +973,7 @@ export default function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           problem_id: selectedProblem.id,
+          problemset_id: activeProblemset?.id || "",
           language,
           code,
           time_limit: timeLimit,
@@ -844,7 +982,7 @@ export default function App() {
       const data: SubmissionResponse = await res.json();
       setResult(data);
       if (selectedProblem) {
-        await fetchSubmissions(selectedProblem.id);
+        await fetchSubmissions(selectedProblem.id, activeProblemset?.id || "");
         if (data.submission_id) setSelectedSubmissionId(data.submission_id);
       }
       if (data.overall === "AC" && data.results.length > 0 && data.results.every((r) => r.verdict === "AC")) {
@@ -854,6 +992,51 @@ export default function App() {
       setIsSubmitting(false);
     }
   };
+
+  // Reload lại trang thì khôi phục trạng thái đã lưu trong cookie (chạy đúng 1 lần lúc mount).
+  // oxlint-disable react-hooks/exhaustive-deps
+  useEffect(() => {
+    const restoreSession = async () => {
+      const saved = readSessionCookie();
+      const psets = await refreshAllData();
+      try {
+        if (saved.view === "management") {
+          setView("management");
+          if (saved.selectedProblemId) await handleSelectProblemInManagement(saved.selectedProblemId);
+        } else if (saved.activeProblemsetId) {
+          const target = psets.find((ps) => ps.id === saved.activeProblemsetId);
+          if (target) {
+            const token = saved.unlockedTokens?.[target.id] || unlockedTokens[target.id];
+            const outcome = await loadProblemsetWithToken(target, token);
+            if (outcome === "locked") {
+              setUnlockedTokens((prev) => {
+                const next = { ...prev };
+                delete next[target.id];
+                return next;
+              });
+              setReunlockedPsIds((prev) => {
+                const next = { ...prev };
+                delete next[target.id];
+                return next;
+              });
+              setPasswordModalTarget(target);
+              setPasswordInput("");
+              setPasswordError(t(locale, "endedLockedNotice"));
+            } else if (outcome === "opened" && saved.selectedProblemId) {
+              await handleSelectProblem(saved.selectedProblemId);
+            }
+          }
+        } else if (saved.activeUnassigned) {
+          handleEnterUnassigned();
+          if (saved.selectedProblemId) await handleSelectProblem(saved.selectedProblemId);
+        }
+      } finally {
+        setSessionRestored(true);
+      }
+    };
+    void restoreSession();
+  }, []);
+  // oxlint-enable react-hooks/exhaustive-deps
 
   const allProblemsetTags = Array.from(
     new Set(problemsets.flatMap((ps) => ps.tags || [])),
@@ -1008,7 +1191,7 @@ export default function App() {
               ) : (
                 <div className="ps-grid">
                   {filteredProblemsets.map((ps) => {
-                    const isUnlocked = !ps.has_password || !!unlockedTokens[ps.id];
+                    const isUnlocked = isProblemsetUnlocked(ps, unlockedTokens, reunlockedPsIds);
                     return (
                       <article
                         key={ps.id}
@@ -1116,6 +1299,9 @@ export default function App() {
                       <span className={`ps-status ps-status-${activeProblemset.status}`}>
                         {getStatusLabel(locale, activeProblemset.status)}
                       </span>
+                      {activeProblemset.unlocked_after_end && (
+                        <span className="ps-lock-badge unlocked">🔓 {t(locale, "reunlockedLabel")}</span>
+                      )}
                       {activeProblemset.date_time && (
                         <span className="submission-meta">
                           {t(locale, "problemsetStartAt")} {formatSchedule(locale, activeProblemset.date_time)}
@@ -1347,81 +1533,117 @@ export default function App() {
 
                   <div className="submissions-block">
                     <div className="panel-header-row">
-                      <h3>{t(locale, "submissions")}</h3>
-                      <span className="badge">{submissions.length}</span>
+                      <div className="submissions-header-title">
+                        <h3>{t(locale, "submissions")}</h3>
+                        <span className="badge">{submissions.length}</span>
+                      </div>
+                      <button
+                        type="button"
+                        className="submissions-toggle-btn"
+                        aria-expanded={submissionsVisible && !reviewLocked}
+                        disabled={reviewLocked}
+                        onClick={() => setSubmissionsVisible((prev) => !prev)}
+                      >
+                        {reviewLocked
+                          ? t(locale, "showListLocked")
+                          : submissionsVisible
+                            ? t(locale, "hideSubmissions")
+                            : t(locale, "showSubmissions")}
+                      </button>
                     </div>
-                    {submissions.length === 0 ? (
-                      <p className="muted">{t(locale, "submissionsEmpty")}</p>
-                    ) : (
-                      <div className="submission-list">
-                        {submissions.map((s) => (
-                          <div
-                            key={s.id}
-                            className={`submission-item ${selectedSubmissionId === s.id ? "active" : ""}`}
-                          >
-                            <div className="submission-item-main">
-                              <span className={`verdict ${s.overall}`}>{s.overall}</span>
-                              <span className="submission-meta">{s.language}</span>
-                              <span className="submission-meta">{formatDate(locale, s.created_at)}</span>
-                              <button
-                                type="button"
-                                className="submission-view-btn"
-                                onClick={() => void handleToggleSubmissionCode(s.id)}
-                                disabled={loadingSubmissionCodeId === s.id}
+                    {reviewLocked && (
+                      <div className="submissions-locked-notice review-locked-notice">
+                        <span aria-hidden="true">🔒</span>
+                        <span>
+                          {t(locale, "reviewLockHint", {
+                            count: reviewAcCount,
+                            date: latestAcAt ? formatDate(locale, latestAcAt) : "—",
+                          })}
+                        </span>
+                      </div>
+                    )}
+                    {submissionsVisible && !reviewLocked && (
+                      <>
+                        {!currentUnlocked && hiddenCurrentCount > 0 && (
+                          <div className="submissions-locked-notice">
+                            <span aria-hidden="true">🔒</span>
+                            <span>{t(locale, "hiddenCurrentHint", { count: hiddenCurrentCount })}</span>
+                          </div>
+                        )}
+                        {submissions.length === 0 ? (
+                          <p className="muted">{t(locale, "submissionsEmpty")}</p>
+                        ) : (
+                          <div className="submission-list">
+                            {submissions.map((s) => (
+                              <div
+                                key={s.id}
+                                className={`submission-item ${selectedSubmissionId === s.id ? "active" : ""}`}
                               >
-                                {loadingSubmissionCodeId === s.id
-                                  ? t(locale, "loading")
-                                  : expandedSubmissionCodes[s.id]
-                                    ? t(locale, "hideCode")
-                                    : t(locale, "viewCode")}
-                              </button>
-                              <button
-                                type="button"
-                                className="submission-view-btn"
-                                onClick={() => void handleViewSubmission(s.id)}
-                                disabled={viewingSubmissionId === s.id}
-                              >
-                                {viewingSubmissionId === s.id ? t(locale, "loading") : t(locale, "details")}
-                              </button>
-                            </div>
-                            {expandedSubmissionCodes[s.id] && submissionCodeCache[s.id] && (
-                              <div className="submission-code-inline">
-                                <div className="submission-code-inline-actions">
-                                  <span className="submission-meta">{t(locale, "codeSubmission")}</span>
+                                <div className="submission-item-main">
+                                  <span className={`verdict ${s.overall}`}>{s.overall}</span>
+                                  <span className="submission-meta">{s.language}</span>
+                                  <span className="submission-meta">{formatDate(locale, s.created_at)}</span>
                                   <button
                                     type="button"
                                     className="submission-view-btn"
-                                    onClick={() => {
-                                      const detail = submissionCodeCache[s.id];
-                                      setLanguage(detail.language);
-                                      setCode(detail.code);
-                                      setTimeLimit(detail.time_limit || 1.0);
-                                      setResult({
-                                        overall: detail.overall,
-                                        compile_error: detail.compile_error,
-                                        results: detail.results || [],
-                                        submission_id: detail.id,
-                                      });
-                                      setSelectedSubmissionId(detail.id);
-                                      setExpandedSubmissionCodes((prev) => ({ ...prev, [s.id]: false }));
-                                    }}
+                                    onClick={() => void handleToggleSubmissionCode(s.id)}
+                                    disabled={loadingSubmissionCodeId === s.id}
                                   >
-                                    {t(locale, "loadIntoEditor")}
+                                    {loadingSubmissionCodeId === s.id
+                                      ? t(locale, "loading")
+                                      : expandedSubmissionCodes[s.id]
+                                        ? t(locale, "hideCode")
+                                        : t(locale, "viewCode")}
                                   </button>
                                   <button
                                     type="button"
                                     className="submission-view-btn"
-                                    onClick={() => setExpandedSubmissionCodes((prev) => ({ ...prev, [s.id]: false }))}
+                                    onClick={() => void handleViewSubmission(s.id)}
+                                    disabled={viewingSubmissionId === s.id}
                                   >
-                                    {t(locale, "hideCode")}
+                                    {viewingSubmissionId === s.id ? t(locale, "loading") : t(locale, "details")}
                                   </button>
                                 </div>
-                                <CodeViewer code={submissionCodeCache[s.id].code || ""} language={submissionCodeCache[s.id].language} />
+                                {expandedSubmissionCodes[s.id] && submissionCodeCache[s.id] && (
+                                  <div className="submission-code-inline">
+                                    <div className="submission-code-inline-actions">
+                                      <span className="submission-meta">{t(locale, "codeSubmission")}</span>
+                                      <button
+                                        type="button"
+                                        className="submission-view-btn"
+                                        onClick={() => {
+                                          const detail = submissionCodeCache[s.id];
+                                          setLanguage(detail.language);
+                                          setCode(detail.code);
+                                          setTimeLimit(detail.time_limit || 1.0);
+                                          setResult({
+                                            overall: detail.overall,
+                                            compile_error: detail.compile_error,
+                                            results: detail.results || [],
+                                            submission_id: detail.id,
+                                          });
+                                          setSelectedSubmissionId(detail.id);
+                                          setExpandedSubmissionCodes((prev) => ({ ...prev, [s.id]: false }));
+                                        }}
+                                      >
+                                        {t(locale, "loadIntoEditor")}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="submission-view-btn"
+                                        onClick={() => setExpandedSubmissionCodes((prev) => ({ ...prev, [s.id]: false }))}
+                                      >
+                                        {t(locale, "hideCode")}
+                                      </button>
+                                    </div>
+                                    <CodeViewer code={submissionCodeCache[s.id].code || ""} language={submissionCodeCache[s.id].language} />
+                                  </div>
+                                )}
                               </div>
-                            )}
+                            ))}
                           </div>
-                        ))}
-                      </div>
+                        )}
+                      </>
                     )}
                   </div>
                 </div>
@@ -1514,6 +1736,7 @@ export default function App() {
                             <option key={st} value={st}>{getStatusLabel(locale, st)}</option>
                           ))}
                         </select>
+                        <p className="muted ps-status-hint">{t(locale, "statusAutoHint")}</p>
                       </div>
                       <div>
                         <label className="field-label">{t(locale, "problemsetPasswordLabel")}</label>
@@ -1626,6 +1849,7 @@ export default function App() {
                               <option key={st} value={st}>{getStatusLabel(locale, st)}</option>
                             ))}
                           </select>
+                          <p className="muted ps-status-hint">{t(locale, "statusAutoHint")}</p>
                         </div>
                         <div>
                           <label className="field-label">{t(locale, "problemsetPasswordLabel")}</label>
@@ -2016,6 +2240,11 @@ export default function App() {
               <p className="muted" style={{ marginTop: 0 }}>
                 {t(locale, "passwordModalDesc", { title: passwordModalTarget.title })}
               </p>
+              {passwordModalTarget.status === "end_time" && (
+                <p className="TLE" style={{ margin: "0 0 8px" }}>
+                  {t(locale, "endedLockedNotice")}
+                </p>
+              )}
               <input
                 type="password"
                 placeholder={t(locale, "passwordPlaceholder")}

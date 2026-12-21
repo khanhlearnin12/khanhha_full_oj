@@ -45,6 +45,7 @@ export interface SubmissionResponse {
 export interface SubmissionSummary {
   id: string;
   problem_id: string;
+  problemset_id?: string;
   language: Language;
   time_limit: number;
   overall: Verdict;
@@ -58,6 +59,27 @@ export interface SubmissionDetail extends SubmissionSummary {
   results: TestCaseResult[];
 }
 
+export interface SubmissionListResponse {
+  problem_id: string;
+  problemset_id?: string;
+  /** Submission hiện có thể thấy: mọi problemset cũ + (current nếu đã AC). */
+  submissions: SubmissionSummary[];
+  /** Đã có ít nhất 1 AC trong problemset hiện tại cho bài này. */
+  current_unlocked: boolean;
+  /** Số submission của problemset hiện tại đang bị ẩn (chưa có AC). */
+  hidden_current_count: number;
+  /** Đã AC >= threshold lần trên bài này và lần AC gần nhất cũ hơn lock_days -> khoá "Hiện danh sách". */
+  review_locked: boolean;
+  /** Tổng số AC của bài trên mọi problemset. */
+  review_ac_count: number;
+  /** Thời điểm AC gần nhất (ms), hoặc null nếu chưa có AC. */
+  latest_ac_at: number | null;
+  /** Ngưỡng AC để bắt đầu tính khoá (mặc định 5). */
+  review_threshold: number;
+  /** Số ngày kể từ lần AC gần nhất thì khoá (mặc định 3). */
+  review_lock_after_days: number;
+}
+
 export type ProblemsetStatus = "not_yet" | "start" | "on_going" | "end_time";
 
 export interface ProblemsetSummary {
@@ -66,7 +88,10 @@ export interface ProblemsetSummary {
   date_time: string;
   end_time: string;
   tags: string[];
+  /** Trạng thái tự tính theo lịch (not_yet/start/on_going/end_time). */
   status: ProblemsetStatus;
+  /** Trạng thái người dùng chọn thủ công trong form (khi không đặt lịch). */
+  manual_status?: ProblemsetStatus;
   has_password: boolean;
   problem_count: number;
   created_at: number;
@@ -75,6 +100,8 @@ export interface ProblemsetSummary {
 
 export interface ProblemsetDetail extends ProblemsetSummary {
   locked: boolean;
+  /** Token được cấp sau khi problemset đã end (đã nhập lại mật khẩu). */
+  unlocked_after_end?: boolean;
   problems: ProblemSummary[];
 }
 

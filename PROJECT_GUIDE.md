@@ -56,15 +56,18 @@ full_oj/
     ├── templates/
     │   └── index.html        # UI cũ (Jinja) dùng trực tiếp qua backend
     └── oj_data/              # dữ liệu bài + test + problemsets (tạo lúc chạy, gitignored)
-        ├── problemsets.json  # danh sách problemset (title, date_time, end_time, tags, status, hash password, problem_ids)
+        ├── problemsets.json  # danh sách problemset (title, date_time, end_time, tags, status, status_updated_at, hash password, problem_ids)
         └── <problem_id>/
             ├── meta.txt
             ├── statement.txt
             ├── assets/       # ảnh/PDF đính kèm đề bài (nếu có)
             │   ├── figure.png
             │   └── document.pdf
-            ├── submissions/  # lịch sử nộp bài (JSON, mới nhất trước)
-            │   └── <timestamp>.json
+            ├── submissions/  # lịch sử nộp, tách riêng theo problemset
+            │   ├── <problemset_id>/  # submission chỉ thuộc problemset này
+            │   │   └── <timestamp>.json
+            │   ├── unassigned/       # submission khi làm bài ngoài problemset
+            │   └── <timestamp>.json  # file cũ của bản trước (vẫn đọc được)
             └── tests/
                 ├── 1.in
                 ├── 1.out
@@ -133,11 +136,17 @@ Các script (trong `package.json`):
 - `SampleTest { name, input, output }`
 - `TestCaseResult { test, verdict, time_ms, detail }`
 - `SubmissionResponse { overall, compile_error, results, submission_id? }`
-- `SubmissionSummary { id, problem_id, language, time_limit, overall, created_at, code_preview }`
+- `SubmissionSummary { id, problem_id, problemset_id?, language, time_limit, overall, created_at, code_preview }`
 - `SubmissionDetail extends SubmissionSummary { code, compile_error, results }`
+- `SubmissionListResponse { problem_id, problemset_id?, submissions, current_unlocked, hidden_current_count }`
+  - `submissions`: submission đang được phép thấy (mọi problemset cũ + current nếu đã AC).
+  - `current_unlocked`: đã có ≥ 1 AC trong problemset hiện tại cho bài này chưa.
+  - `hidden_current_count`: số submission của problemset hiện tại đang bị ẩn.
 - `ProblemsetStatus = "not_yet" | "start" | "on_going" | "end_time"`
-- `ProblemsetSummary { id, title, date_time, end_time, tags, status, has_password, problem_count, created_at, problem_ids? }`
-- `ProblemsetDetail extends ProblemsetSummary { locked, problems }`
+- `ProblemsetSummary { id, title, date_time, end_time, tags, status, manual_status?, has_password, problem_count, created_at, problem_ids? }`
+  - `status`: trạng thái **tự tính theo lịch** do backend trả về.
+  - `manual_status`: trạng thái người dùng chọn trong form (dùng khi không đặt lịch).
+- `ProblemsetDetail extends ProblemsetSummary { locked, unlocked_after_end?, problems }`
 
 ### 3.6. State & function/hành động cụ thể (trong `App.tsx`)
 
@@ -146,13 +155,18 @@ Các script (trong `package.json`):
 - `locale`: ngôn ngữ UI (`vi | en | zh-TW`, lưu `localStorage` key `local-oj-locale`, đồng bộ `document.documentElement.lang`).
 - `snowEnabled`: bật/tắt hiệu ứng tuyết.
 - `view`: tab đang mở (`gym | management`).
+- `unlockedTokens`: map `problemset_id -> token` mở khoá (sessionStorage `local-oj-ps-tokens` + cookie `local-oj-session`).
+- `reunlockedPsIds`: map đánh dấu problemset đã **nhập lại mật khẩu sau khi end** (token cũ không còn dùng được).
+- `sessionRestored`: chặn ghi cookie trước khi khôi phục xong trạng thái lúc mount (tránh ghi đè cookie bằng state rỗng).
 - `showFireworks`: bật/tắt pháo hoa chúc mừng (tự tắt sau 4.5s bằng `useEffect`).
 - `problems`: danh sách bài (`ProblemSummary[]`).
 - `selectedProblem`: bài đang chọn (`ProblemDetail | null`).
 - `expandedAssets`: map `url -> boolean`, quyết định asset ảnh/PDF nào đang mở preview (bấm "Xem/Ẩn" mới render).
 - `problemId/title/statement/zipFile/imageFiles/pdfFiles/uploadMsg/uploadingImages/uploadingPdfs`: state form upload bài + test + ảnh + PDF.
 - `language`, `timeLimit`, `code`, `isSubmitting`, `result`: state Code Place & kết quả chấm.
-- `submissions`: danh sách submission của bài đang chọn (`SubmissionSummary[]`).
+- `submissions`: danh sách submission đang hiển thị của bài đang chọn (`SubmissionSummary[]`) — gồm submission mọi problemset cũ + submission problemset hiện tại (chỉ sau khi có AC).
+- `currentUnlocked` / `hiddenCurrentCount`: trạng thái khoá của submission trong problemset hiện tại (từ `SubmissionListResponse`), dùng để hiện thông báo "nộp AC 1 lần để hiện".
+- `submissionsVisible`: bật/tắt **toàn bộ khối danh sách Submissions** (khác với "Xem code/Ẩn code" trên từng item). Khởi tạo từ cookie (`submissionsVisible !== false`, mặc định hiện), tự lưu vào cookie khi đổi.
 - `selectedSubmissionId`: submission đang xem lại (highlight trong danh sách).
 
 #### Hằng số
@@ -160,7 +174,10 @@ Các script (trong `package.json`):
 
 #### Hàm / hành động
 - `fetchProblems()`: `GET /api/problems`, cập nhật `problems`; gọi lúc mount và sau khi upload bài/ảnh/PDF.
-- `fetchSubmissions(problemId)`: `GET /api/problems/{id}/submissions`, cập nhật `submissions`.
+- `fetchSubmissions(problemId, problemsetId?)`: `GET /api/problems/{id}/submissions?problemset_id=...`, cập nhật `submissions` + `currentUnlocked` + `hiddenCurrentCount`. Có `problemsetId`: trả submission các problemset **khác** (luôn hiện) + submission problemset hiện tại (chỉ khi đã AC); chưa AC thì current bị ẩn và đếm vào `hiddenCurrentCount`. Không có `problemsetId`: lấy submission chế độ unassigned (kèm file cũ tương thích), không khoá.
+- `readSessionCookie()` / `writeSessionCookie()`: đọc/ghi cookie `local-oj-session` (7 ngày) lưu `{ activeProblemsetId, activeUnassigned, selectedProblemId, view, unlockedTokens, reunlockedPsIds, submissionsVisible }`. Một `useEffect` chạy 1 lần lúc mount sẽ đọc cookie, refresh danh sách rồi mở lại đúng problemset/bài đang dùng; effect khác ghi cookie mỗi khi state thay đổi (chỉ sau `sessionRestored === true`). `submissionsVisible` được khởi tạo trực tiếp từ cookie nên reload vẫn giữ trạng thái ẩn/hiện danh sách.
+- Nút **Ẩn danh sách / Hiện danh sách** trong header khối Submissions: `setSubmissionsVisible((prev) => !prev)`; chỉ ẩn phần nội dung (notice + list), header và badge số lượng vẫn hiện.
+- `isProblemsetUnlocked(ps, tokens, reunlocked)`: problemset có mật khẩu thì chỉ coi là mở khi có token; nếu `status === "end_time"` thì bắt buộc token phải được cấp lại bằng mật khẩu (`reunlockedPsIds[ps.id]`).
 - `handleSelectProblem(id)` (tab Gym):
   - `GET /api/problems/{id}`
   - Cập nhật `selectedProblem`, reset `result`/`expandedAssets`/`showFireworks`/`selectedSubmissionId`.
@@ -179,20 +196,20 @@ Các script (trong `package.json`):
   - `Alt + Enter` hoặc `Cmd + Enter` (macOS): gọi `onSubmitShortcut()` -> `handleCodeSubmit()` nếu không đang chấm.
 - `handleUploadSubmit(e)`: form Management, gửi `FormData` gồm `problem_id`, `title`, `statement`, `zip_file`, nhiều `images` và nhiều `pdf_files` tới `POST /api/problems`; reset form, reload danh sách, tự chọn bài vừa tạo.
 - `handleUploadImagesForSelected(e)` / `handleUploadPdfsForSelected(e)`: gửi `POST /api/problems/{id}/images` hoặc `/pdfs`, refresh chi tiết bài + danh sách.
-- `handleCodeSubmit()`: `POST /api/submit` với `{ problem_id, language, code, time_limit }`; hiển thị kết quả, reload submissions, lưu `submission_id`, bật pháo hoa nếu AC toàn bộ test.
+- `handleCodeSubmit()`: `POST /api/submit` với `{ problem_id, problemset_id, language, code, time_limit }` (`problemset_id` lấy từ `activeProblemset?.id`, để trống khi làm bài unassigned); hiển thị kết quả, reload **submission theo đúng problemset**, lưu `submission_id`, bật pháo hoa nếu AC toàn bộ test. `fetchSubmissionDetail()` cũng gửi `problemset_id` để chỉ đọc được submission trong scope hiện tại.
 
 #### Hiển thị kết quả
 - Banner chúc mừng + pháo hoa khi `overall === "AC"`.
 - Nếu `overall === "CE"`: hiển thị `compile_error`.
 - Ngược lại: bảng từng test với `verdict`, `time_ms`, `detail` (màu theo class `.AC/.WA/.RE/.TLE/.CE`).
-- Khối `Submissions`: list các lần nộp (verdict, ngôn ngữ, thời gian). Mỗi item có:
+- Khối `Submissions`: header gồm tiêu đề + badge số lượng + nút **"Ẩn danh sách"/"Hiện danh sách"** (`aria-expanded` theo `submissionsVisible`). Khi ẩn, toàn bộ nội dung bên dưới (notice khoá + danh sách) không render; khi hiện: list các lần nộp (verdict, ngôn ngữ, thời gian) — submission của problemset cũ hiện ngay; nếu `currentUnlocked === false` và `hiddenCurrentCount > 0` thì hiện dòng thông báo 🔒 giải AC 1 lần để mở submission của problemset hiện tại. Mỗi item có:
   - nút **"Xem code"/"Ẩn code"** để mở/đóng code inline đã format + highlight (có nút "Nạp vào editor" và "Ẩn code" bên trong);
   - nút **"Chi tiết"** mở modal đầy đủ (có thể ẩn/hiện code, nạp code vào editor).
 
 #### Layout theo tab
 - **Gym** (2 bước):
-  1. **Problemsets Lobby**: hiển thị danh sách problemset trước khi vào bài tập (lọc theo tên/tag, status `Not yet / Start / On going / End time`, hiển thị ngày giờ, end time, tags, trạng thái khoá mật khẩu, số bài). Nếu có bài tập chưa gán vào problemset nào sẽ có thẻ **"Bài tập khác (chưa thuộc problemset)"** để truy cập ngay.
-  2. **Workspace trong Problemset**: thanh breadcrumb phía trên (**Quay lại Problemsets**, thông tin problemset, nút **Khoá lại** nếu có mật khẩu); cột trái danh sách bài trong problemset; cột phải đề bài (kèm ảnh/PDF dạng bấm "Xem"), sample, Code Place, kết quả, Submissions.
+  1. **Problemsets Lobby**: hiển thị danh sách problemset trước khi vào bài tập (lọc theo tên/tag, status `Not yet / Start / On going / End time`, hiển thị ngày giờ, end time, tags, trạng thái khoá mật khẩu, số bài). Status được backend tính tự động theo lịch; problemset đã `End time` và có mật khẩu luôn hiện 🔒 và bắt nhập lại mật khẩu (dù đã mở trước đó). Nếu có bài tập chưa gán vào problemset nào sẽ có thẻ **"Bài tập khác (chưa thuộc problemset)"** để truy cập ngay.
+  2. **Workspace trong Problemset**: thanh breadcrumb phía trên (**Quay lại Problemsets**, thông tin problemset, badge "Đã mở lại sau khi end" nếu vừa nhập lại mật khẩu, nút **Khoá lại** nếu có mật khẩu); cột trái danh sách bài trong problemset; cột phải đề bài (kèm ảnh/PDF dạng bấm "Xem"), sample, Code Place, kết quả, Submissions (problemset cũ hiện bình thường; submission của problemset hiện tại bị ẩn tới khi có AC — xem 4.8).
 - **Management** (2 sub-tab):
   - **Problemsets**: cột trái form tạo problemset mới (title, id tuỳ chọn, ngày & giờ bắt đầu, end time tuỳ chọn, tags phân cách dấu phẩy, status, password tuỳ chọn, chọn bài tập); cột phải danh sách problemset để chỉnh sửa thông tin, gán/bỏ bài tập, đổi/xoá mật khẩu, hoặc xoá problemset (không xoá bài gốc).
   - **Problems**: cột trái form "Thêm bài mới" (có dropdown gán vào Problemset tuỳ chọn); cột phải "Quản lý bài tập" (chọn bài, chỉnh sửa tiêu đề/đề, upload thêm/thay thế test, thêm ảnh/PDF).
@@ -244,6 +261,7 @@ Pydantic model:
   - `language: str` (`cpp | c | python`)
   - `code: str`
   - `time_limit: float = 1.0` (giây)
+  - `problemset_id: str = ""` (scope của submission; rỗng = bài unassigned)
 
 ### 4.4. Cấu trúc lưu trữ bài/test (`oj_data/`)
 
@@ -251,7 +269,7 @@ Mỗi bài là một thư mục `oj_data/<problem_id>/`:
 - `meta.txt`: tên bài (1 dòng/text).
 - `statement.txt`: đề bài (text).
 - `assets/` (tuỳ chọn): ảnh và PDF đính kèm đề bài.
-- `submissions/` (tuỳ chọn): lịch sử nộp, mỗi lần nộp là 1 file `<timestamp>.json` chứa `id`, `problem_id`, `language`, `time_limit`, `code`, `overall`, `compile_error`, `results`, `created_at`. API list chỉ trả metadata + `code_preview` (120 ký tự đầu).
+- `submissions/` (tuỳ chọn): lịch sử nộp, **tách riêng theo problemset**: `submissions/<problemset_id>/<timestamp>.json` và `submissions/unassigned/<timestamp>.json`. Mỗi file chứa `id`, `problem_id`, `problemset_id`, `language`, `time_limit`, `code`, `overall`, `compile_error`, `results`, `created_at`. API list chỉ trả metadata + `code_preview` (tối đa 10 dòng / 600 ký tự). File `<timestamp>.json` phẳng trong `submissions/` của bản cũ vẫn đọc được khi vào chế độ unassigned. Submission của **problemset cũ vẫn hiện bình thường** khi xem bài ở problemset khác; chỉ submission của **problemset hiện tại** bị ẩn cho tới khi có AC trong scope đó.
 - `tests/`: chứa các file test.
 
 Quy ước cặp test:
@@ -272,6 +290,7 @@ Khi upload ZIP:
 
 #### `GET /api/problemsets`
 - Trả danh sách problemset công khai (`ProblemsetSummary[]`), không trả `password_hash`/`password_salt`, không lộ `problem_ids` nếu problemset đang đặt mật khẩu.
+- `status` luôn là trạng thái **tính theo lịch hiện tại**; `manual_status` là giá trị lưu trong form để tiện chỉnh sửa.
 
 #### `GET /api/problemsets/manage`
 - Trả đầy đủ danh sách problemset kèm `problem_ids` (vẫn ẩn hash/salt) để phục vụ tab **Management → Problemsets**.
@@ -283,16 +302,19 @@ Khi upload ZIP:
 - Tạo problemset mới: `{ id?, title, date_time?, end_time?, tags?, status?, password?, problem_ids? }`.
 - `status` hợp lệ: `not_yet | start | on_going | end_time`.
 - `password` (tuỳ chọn) được băm bằng `PBKDF2-HMAC-SHA256` + salt ngẫu nhiên 16 byte; không lưu plaintext.
+- Lưu thêm `status_updated_at` (ms) làm mốc khoá khi người dùng tự chuyển `status` sang `end_time` mà không có `end_time` cụ thể.
 
 #### `GET /api/problemsets/{ps_id}`
-- Trả thông tin chi tiết + `locked` + `problems`.
+- Trả thông tin chi tiết + `locked` + `problems` + `unlocked_after_end`.
 - Nếu có mật khẩu và chưa gửi header `X-Access-Token` hợp lệ: trả `locked: true` và `problems: []`.
+- Nếu trạng thái tính được là `end_time`: mọi token cấp **trước** `end_time` (hoặc trước `status_updated_at` nếu end thủ công) đều vô hiệu → `locked: true`; chỉ token cấp lại bằng mật khẩu sau đó mới mở được (`unlocked_after_end: true`).
 
 #### `POST /api/problemsets/{ps_id}/unlock` (JSON)
-- Body `{ password }`. Xác thực bằng `hmac.compare_digest`; sai trả `403`, đúng trả `{ ok: true, token, problemset }`. Token lưu trong memory (`UNLOCK_TOKENS`).
+- Body `{ password }`. Xác thực bằng `hmac.compare_digest`; sai trả `403`, đúng trả `{ ok: true, token, problemset, reunlocked }`.
+- `UNLOCK_TOKENS` lưu dạng `{ token: thời_điểm_cấp_ms }` trong memory. `reunlocked: true` nếu problemset đã `end_time` (dùng để UI đánh dấu đã nhập lại mật khẩu).
 
 #### `PUT /api/problemsets/{ps_id}` (JSON)
-- Cập nhật `title`, `date_time`, `end_time`, `tags`, `status`, `problem_ids`, đổi `password` hoặc `clear_password: true`. Khi đổi/xoá mật khẩu sẽ huỷ các token cũ của problemset đó.
+- Cập nhật `title`, `date_time`, `end_time`, `tags`, `status`, `problem_ids`, đổi `password` hoặc `clear_password: true`. Khi đổi giá trị `status` sẽ cập nhật `status_updated_at`; khi đổi/xoá mật khẩu sẽ huỷ các token cũ của problemset đó.
 
 #### `DELETE /api/problemsets/{ps_id}`
 - Xoá problemset khỏi `problemsets.json` (không xoá các thư mục bài tập gốc trong `oj_data/`).
@@ -358,7 +380,7 @@ Lỗi 400 nếu ID rỗng, ảnh/PDF sai định dạng hoặc quá lớn, ZIP h
 - Serve ảnh hoặc PDF đính kèm (chỉ cho phép đuôi nằm trong `ALLOWED_ASSET_EXTS`, chặn path traversal).
 
 #### `POST /api/submit` (JSON)
-Body: `{ "problem_id", "language", "code", "time_limit" }`. Trả:
+Body: `{ "problem_id", "problemset_id" (tuỳ chọn), "language", "code", "time_limit" }`. Submission được lưu riêng vào `submissions/<problemset_id>/` (hoặc `submissions/unassigned/` nếu để trống). Submission của problemset cũ vẫn xem được ở problemset khác; submission của problemset hiện tại bị ẩn tới khi có ≥ 1 AC trong scope đó (xem 4.8). Trả:
 ```json
 {
   "overall": "AC",
@@ -370,10 +392,15 @@ Body: `{ "problem_id", "language", "code", "time_limit" }`. Trả:
 - Mọi lần chấm (kể cả CE) đều được lưu vào `submissions/`, kèm `submission_id` trong response.
 
 #### `GET /api/problems/{problem_id}/submissions`
-- Trả `{ "problem_id": "...", "submissions": [SubmissionSummary, ...] }`, sắp xếp mới nhất trước.
+- Query `?problemset_id=<id>` (tuỳ chọn). Trả `{ "problem_id", "problemset_id", "submissions", "current_unlocked", "hidden_current_count" }`, sắp xếp mới nhất trước.
+- Có `problemset_id`: `submissions` gồm mọi submission của **các problemset khác** (luôn hiện) + submission của problemset hiện tại **chỉ khi đã có ≥ 1 AC trong scope này**. Khi chưa có AC, current bị loại khỏi `submissions` và đếm ở `hidden_current_count`, `current_unlocked = false`.
+- Không truyền `problemset_id`: đọc `submissions/unassigned/` + file phẳng cũ của bản trước; không áp dụng khoá (`current_unlocked = true`).
+- Sau khi user nộp AC trong problemset hiện tại, gọi lại API là `current_unlocked` chuyển `true` và các submission current xuất hiện (kể cả các lần WA trước đó).
 
 #### `GET /api/problems/{problem_id}/submissions/{submission_id}`
-- Trả full `SubmissionDetail` (code + kết quả) để UI nạp lại code cũ.
+- Query `?problemset_id=<id>` (tuỳ chọn). Trả full `SubmissionDetail` (code + kết quả) để UI nạp lại code cũ.
+- Submission ở **problemset khác** (cũ) luôn đọc được bình thường.
+- Submission thuộc **problemset hiện tại** chỉ đọc được khi đã có ≥ 1 AC trong scope đó; nếu chưa có thì trả **404** (kể cả biết `submission_id`). Điều này chặn việc bypass ẩn bằng cách gọi thẳng API chi tiết.
 
 ### 4.6. Cách backend chấm input/output (chi tiết)
 
@@ -424,6 +451,46 @@ Sau đó so sánh chuỗi bằng nhau tuyệt đối:
 - Gặp verdict đầu tiên khác `AC` thì khóa `overall` thành verdict đó (nhưng vẫn chạy tiếp các test còn lại).
 - Nếu lỗi biên dịch: trả ngay `overall = CE`.
 
+### 4.7. Status problemset theo thời gian & khoá sau khi end
+
+Backend không dùng trực tiếp `status` lưu trong `problemsets.json` khi có lịch; hàm `derive_problemset_status()` tính lại theo `datetime.now()` mỗi lần trả API:
+
+| Điều kiện | `status` trả về |
+| --- | --- |
+| Không đặt cả `date_time` lẫn `end_time` | `status` do người dùng chọn trong form (`manual_status`) |
+| `now < date_time - 15 phút` | `not_yet` |
+| `date_time - 15 phút <= now < date_time` | `start` (khoảng 15 phút trước giờ bắt đầu) |
+| `date_time <= now <= end_time` | `on_going` |
+| `now > end_time` | `end_time` |
+| Chỉ đặt `end_time` (chưa tới giờ đó) | `on_going` |
+
+- Hằng số cấu hình: `START_SOON_WINDOW_MINUTES = 15` trong `local-oj/app.py`.
+- `date_time` / `end_time` nhận cả chuỗi `datetime-local` (`YYYY-MM-DDTHH:mm`) lẫn ISO có timezone; chuỗi không có timezone được hiểu là giờ địa phương.
+- Nếu người dùng tự đổi `status` thành `end_time` trong Management (không có `end_time`), backend ghi `status_updated_at` làm mốc khoá.
+
+Khoá mật khẩu sau khi end:
+- Problemset có mật khẩu và `status === "end_time"` luôn trả `locked: true`, `problems: []` với token cũ (kể cả token còn trong cookie/sessionStorage).
+- Người dùng phải gọi lại `POST /api/problemsets/{id}/unlock` với đúng mật khẩu; token mới có thời điểm cấp >= mốc end/status_updated_at nên được chấp nhận (`unlocked_after_end: true`).
+- Nút **Khoá lại** trong breadcrumb xoá token và cờ mở lại; reload sau đó vẫn bắt nhập mật khẩu.
+
+### 4.8. Ẩn submission của problemset hiện tại cho tới khi AC
+
+Đây là **điều chỉnh** so với mục 18.(1) ở phần `update_session` (ban đầu tách hẳn submission theo problemset). Hành vi hiện tại:
+
+| Scope submission | Hiện khi nào |
+| --- | --- |
+| Problemset **khác** (cũ) — cùng bài được dùng lại | Luôn hiện bình thường, kể cả chi tiết/code |
+| Problemset **hiện tại** | Ẩn cho tới khi user nộp đạt **AC ít nhất 1 lần** cho bài đó trong problemset hiện tại |
+| Chế độ **unassigned** | Hiện bình thường, không bị khoá |
+
+- Backend:
+  - `current_scope_has_ac(problem_id, problemset_id)` kiểm tra có submission `overall == "AC"` trong scope hiện tại.
+  - `load_all_submissions()` gộp mọi scope để lấy phần submission cũ; `list_submissions()` trả `submissions` (cũ + current nếu đã mở), `current_unlocked`, `hidden_current_count`.
+  - `get_submission()` vẫn cho đọc submission scope khác; với submission của scope hiện tại thì từ chối **404** khi chưa có AC (chặn bypass qua API chi tiết).
+- Frontend: `fetchSubmissions()` nạp 3 giá trị trên; khối Submissions hiện dòng 🔒 "Submission của problemset hiện tại ({count}) sẽ hiện sau khi bạn nộp AC 1 lần. Các problemset cũ vẫn xem bình thường." Sau khi `handleCodeSubmit()` nhận `overall === "AC"`, hàm reload submissions → current hiện ra (cả các lần WA trước đó).
+- Tính AC theo **từng bài trong từng problemset**: AC ở bài A/set X không mở submission của bài B/set X, và AC ở set Y không mở submission của set X.
+- Ngoài ra, khối Submissions có nút **"Ẩn danh sách"/"Hiện danh sách"** để thu gọn/mở toàn bộ nội dung (độc lập với cơ chế khoá ở trên và với nút "Xem code" từng item); trạng thái này nằm trong cookie `local-oj-session` (`submissionsVisible`) nên reload vẫn giữ nguyên (xem mục (20)).
+
 ---
 
 ## 5. Lưu ý / giới hạn (quan trọng khi dùng cá nhân)
@@ -433,7 +500,9 @@ Sau đó so sánh chuỗi bằng nhau tuyệt đối:
 - **Compile timeout**: C/C++ compile giới hạn 10s.
 - **Không có queue/isolate**: nhiều lần submit cùng lúc có thể tranh tài nguyên.
 - **Dữ liệu local**: bài/test nằm trong `local-oj/oj_data/` (nên backup nếu cần).
-- **Upload ZIP replace**: upload cùng `problem_id` sẽ ghi đè bài cũ.
+- **Upload ZIP replace**: upload cùng `problem_id` sẽ ghi đè bài cũ (kể cả thư mục `submissions/` của bài đó).
+- **Submission theo problemset**: cùng 1 bài dùng lại ở 2 problemset sẽ có 2 lịch sử nộp riêng. Submission của problemset **cũ vẫn hiện** khi xem bài ở set khác; submission của problemset **hiện tại bị ẩn** cho tới khi nộp AC 1 lần trong set đó (xem mục 4.8).
+- **Cookie phiên**: `local-oj-session` chỉ lưu trạng thái UI + token mở khoá ở phía browser (7 ngày, `SameSite=Lax`); token vẫn nằm trong memory backend nên restart backend phải nhập lại mật khẩu. Problemset đã end tự động vô hiệu token cũ dù cookie còn.
 
 ## 6. Ý tưởng mở rộng (nếu cần)
 - Thêm `requirements.txt` / `pyproject.toml` cho backend.
@@ -614,6 +683,66 @@ Phần này ghi lại các cập nhật đã làm trong phiên làm việc gần
   - Cập nhật hint dưới editor thành `Alt/Cmd + Enter` (đa ngôn ngữ vi/en/zh-TW) để người dùng macOS thấy rõ phím tắt.
 - **Kiểm tra**:
   - `npm --prefix local-oj-ui run build` (pass).
+
+### 18) Submission riêng theo Problemset + status theo lịch + auto-lock khi end + cookie phiên
+
+Theo yêu cầu xử lý 4 điểm: tạo problemset mới dùng lại bài cũ không được mang submission cũ, status chạy theo thời gian, end thì khoá lại và phải nhập lại mật khẩu, reload vẫn giữ trạng thái người dùng.
+
+#### (1) Tách submission theo Problemset
+- Backend `Submission` thêm `problemset_id: str = ""`; `save_submission()` ghi vào `oj_data/<problem_id>/submissions/<problemset_id>/<timestamp>.json` (rỗng → `submissions/unassigned/`). ID submission được cấp tăng dần theo ms để không trùng khi nộp cùng lúc ở 2 scope.
+- `GET /api/problems/{pid}/submissions?problemset_id=...` và `GET .../submissions/{sid}?problemset_id=...` ban đầu chỉ đọc trong scope đó, đọc scope khác trả 404; không truyền query thì đọc `unassigned/` + file phẳng cũ (tương thích dữ liệu cũ). **Đã sửa ở mục (19)**: giờ submission scope khác (cũ) hiện bình thường, còn scope hiện tại bị ẩn tới khi có AC trong scope đó.
+- Frontend `fetchSubmissions()`, `fetchSubmissionDetail()` gửi `activeProblemset?.id`; `handleCodeSubmit()` gửi `problemset_id` trong body. Đổi problemset/đổi bài đều reset danh sách submission.
+- **Đã điều chỉnh ở mục (19)**: ban đầu hiểu là problemset mới "không lấy lại" submission cũ; theo yêu cầu sửa lại thì submission problemset cũ **vẫn hiện**, chỉ submission problemset hiện tại bị ẩn tới khi AC 1 lần.
+
+#### (2) Status tự động theo thời gian
+- Thêm `parse_schedule_ms()`, `derive_problemset_status()`; `START_SOON_WINDOW_MINUTES = 15`.
+- `serialize_problemset()` trả `status` (tính theo lịch) + `manual_status` (giá trị form). Không đặt lịch thì dùng `manual_status`. Có lịch: trước start 15p = `not_yet`, 15p trước start = `start`, trong lịch = `on_going`, quá `end_time` = `end_time`.
+- UI form tạo/sửa problemset có dòng ghi chú "tự động theo lịch", bộ lọc lobby dùng `status` đã tính; `handleSelectProblemsetForEdit()` nạp `manual_status` để form không bị ghi đè bởi status tự động.
+
+#### (3) Đã end + có mật khẩu thì khoá, nhập lại mật khẩu để mở
+- `UNLOCK_TOKENS` đổi từ `set` sang `{token: issued_at_ms}`.
+- `is_problemset_unlocked()` khi `status === "end_time"` chỉ chấp nhận token có `issued_at >= end_time` (hoặc `status_updated_at` nếu end thủ công). `GET /api/problemsets/{id}` trả `locked: true`, `problems: []`, `unlocked_after_end: false` với token cũ.
+- `POST /api/problemsets/{id}/unlock` vẫn xác thực mật khẩu như cũ, cấp token mới kèm `reunlocked: true`. Frontend lưu cờ `reunlockedPsIds`, hiển thị badge "Đã mở lại sau khi end"; lobby hiện 🔒 và modal có thông báo "Đã hết thời gian. Nhập lại mật khẩu để mở khoá.".
+- Đổi mật khẩu / xoá problemset / tự chuyển status sang `end_time` đều xoá token + cờ mở lại trên UI.
+
+#### (4) Cookie lưu trạng thái người dùng
+- Cookie `local-oj-session` (7 ngày, `SameSite=Lax`) lưu `{ activeProblemsetId, activeUnassigned, selectedProblemId, view, unlockedTokens, reunlockedPsIds, submissionsVisible }`; vẫn giữ sessionStorage `local-oj-ps-tokens` để tương thích.
+- `readSessionCookie()` / `writeSessionCookie()` trong `App.tsx`; effect mount đọc cookie → refresh API → mở lại problemset/bài đang dùng (nếu token đã bị vô hiệu do end thì mở modal nhập mật khẩu). `sessionRestored` chặn ghi cookie lúc state còn rỗng.
+
+#### Kiểm tra đã thực hiện
+- `python3 -m py_compile local-oj/app.py` (pass).
+- `npm --prefix local-oj-ui run build` (pass) và `npm --prefix local-oj-ui run lint` (0 warning).
+- Test logic backend bằng venv (`local-oj/.venv/bin/python`) với `DATA_DIR` tạm: 5 case status theo lịch (not_yet/start/on_going/end/manual), token cũ bị từ chối sau end + token mới sau nhập mật khẩu được chấp nhận, submission tách 2 problemset và không đọc chéo scope — tất cả pass; dữ liệu thật trong `local-oj/oj_data/` không bị chỉnh sửa. (Riêng phần "không đọc chéo scope" đã được đổi ở mục (19).)
+
+### 19) Sửa lại cơ chế submission: ẩn current tới khi AC, old vẫn hiện
+
+Người dùng đính chính sau câu hỏi làm rõ: "chỉ ẩn problem set hiện tại cho đến khi AC một lần, còn những problem set cũ thì vẫn hiện bình thường". Chi tiết ở mục **4.8**.
+
+- **Backend `local-oj/app.py`**:
+  - Thêm `all_submission_dirs()` / `load_all_submissions()` (gộp mọi scope) và `current_scope_has_ac()`.
+  - `GET /api/problems/{pid}/submissions?problemset_id=X`: trả `submissions` = mọi scope **khác X** + scope X **chỉ khi đã có AC trong X**; kèm `current_unlocked`, `hidden_current_count`. Không truyền query → giữ nguyên chế độ unassigned, không khoá.
+  - `GET .../submissions/{sid}?problemset_id=X`: submission scope khác luôn đọc được; submission scope X trả 404 nếu X chưa có AC (chặn bypass).
+- **Frontend**:
+  - `types.ts`: thêm `SubmissionListResponse`.
+  - `App.tsx`: thêm state `currentUnlocked`, `hiddenCurrentCount`; `fetchSubmissions()` nạp cả 3; đổi bài/problemset reset chúng; khối Submissions hiện dòng 🔒 `hiddenCurrentHint` khi `!currentUnlocked && hiddenCurrentCount > 0`.
+  - `i18n.ts`: thêm key `hiddenCurrentHint` cho vi/en/zh-TW.
+  - `App.css`: style `.submissions-locked-notice`.
+- **Kiểm tra**: `python3 -m py_compile local-oj/app.py` OK; `npm --prefix local-oj-ui run build` OK; `npm --prefix local-oj-ui run lint` OK; test venv với `DATA_DIR` tạm: old-set WA+AC hiện ngay, new-set WA bị ẩn + chi tiết 404, sau khi thêm AC vào new-set thì cả 4 submission hiện và chi tiết mở được, unassigned không đổi — tất cả pass, dữ liệu thật không bị đụng.
+
+### 20) Thêm nút ẩn/hiện cả khối Submissions
+
+Yêu cầu: "add hide and show feature for submission part" — tách biệt với nút "Xem code/Ẩn code" có sẵn trên từng submission.
+
+- **Frontend `local-oj-ui/src/App.tsx`**:
+  - `SavedSession` thêm `submissionsVisible?: boolean`.
+  - State `submissionsVisible` khởi tạo từ `readSessionCookie().submissionsVisible !== false` (mặc định là hiện).
+  - Header khối Submissions: bọc `<h3>` + badge trong `.submissions-header-title`, thêm nút `.submissions-toggle-btn` với `aria-expanded={submissionsVisible}`, label `hideSubmissions`/`showSubmissions`, onClick đảo state.
+  - Toàn bộ nội dung (notice 🔒 + empty state + danh sách) nằm trong `{submissionsVisible && (<>...</>)}`; header/badge vẫn hiện khi đã ẩn.
+  - `writeSessionCookie()` ghi thêm `submissionsVisible` và đưa vào dependency list của effect ghi cookie.
+- **`i18n.ts`**: thêm `hideSubmissions` / `showSubmissions` cho vi ("Ẩn danh sách"/"Hiện danh sách"), en ("Hide list"/"Show list"), zh-TW ("隱藏列表"/"顯示列表").
+- **`App.css`**: thêm `.submissions-header-title` (flex, gap 8px) và `.submissions-toggle-btn` (border/padding như `.submission-view-btn`), giữ badge sát tiêu đề còn nút nằm bên phải.
+- **Backend**: không đổi (chỉ là UI collapse; dữ liệu vẫn được fetch đúng như mục (19)).
+- **Kiểm tra**: `npm --prefix local-oj-ui run lint` (0 warning) OK; `npm --prefix local-oj-ui run build` OK.
 
 ### problem_meet
 

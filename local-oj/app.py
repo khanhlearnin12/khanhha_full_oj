@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import time
 import zipfile
+from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
 
@@ -278,7 +279,15 @@ def judge_in_docker(sub: "Submission", tests_dir: Path, stems: list[str]) -> dic
 
 PROBLEMSETS_FILE = DATA_DIR / "problemsets.json"
 ALLOWED_PROBLEMSET_STATUSES = {"not_yet", "start", "on_going", "end_time"}
-UNLOCK_TOKENS: dict[str, set[str]] = {}
+# Khoảng thời gian trước giờ bắt đầu được coi là trạng thái "start" (đang bắt đầu).
+START_SOON_WINDOW_MINUTES = 15
+# Ôn tập: sau REVIEW_AC_THRESHOLD lần AC trên cùng 1 bài (mọi problemset), nếu lần AC
+# gần nhất cũ hơn REVIEW_LOCK_DAYS ngày thì khoá nút "Hiện danh sách" của bài đó.
+REVIEW_AC_THRESHOLD = 5
+REVIEW_LOCK_DAYS = 3
+# ps_id -> {token: thời điểm cấp token (ms)}. Token cấp sau khi end được coi là mở lại bằng mật khẩu.
+UNLOCK_TOKENS: dict[str, dict[str, int]] = {}
+_LAST_SUBMISSION_ID_MS = 0
 
 
 def hash_password(password: str, salt: Optional[str] = None) -> tuple[str, str]:
@@ -330,6 +339,56 @@ def save_problemsets(items: list[dict]) -> None:
     tmp_file.replace(PROBLEMSETS_FILE)
 
 
+def parse_schedule_ms(value: Optional[str]) -> Optional[int]:
+    """Đổi chuỗi datetime-local / ISO sang mốc thời gian (ms). None nếu không hợp lệ."""
+    if not value or not str(value).strip():
+        return None
+    text = str(value).strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        # datetime-local từ trình duyệt là giờ địa phương.
+        dt = dt.astimezone()
+    return int(dt.timestamp() * 1000)
+
+
+def derive_problemset_status(ps: dict) -> str:
+    """Trạng thái tính theo lịch: not_yet -> start (15p trước) -> on_going -> end_time."""
+    stored = ps.get("status", "not_yet")
+    if stored not in ALLOWED_PROBLEMSET_STATUSES:
+        stored = "not_yet"
+
+    start_ms = parse_schedule_ms(ps.get("date_time"))
+    end_ms = parse_schedule_ms(ps.get("end_time"))
+    # Không đặt lịch thì dùng status do người dùng chọn thủ công.
+    if start_ms is None and end_ms is None:
+        return stored
+
+    now_ms = int(time.time() * 1000)
+    if end_ms is not None and now_ms > end_ms:
+        return "end_time"
+    if start_ms is None:
+        # Chỉ có end_time (và chưa tới giờ đó) thì coi như đang diễn ra.
+        return "on_going"
+    if now_ms < start_ms - START_SOON_WINDOW_MINUTES * 60_000:
+        return "not_yet"
+    if now_ms < start_ms:
+        return "start"
+    return "on_going"
+
+
+def problemset_lock_since_ms(ps: dict) -> int:
+    """Thời điểm bắt đầu khoá (end_time nếu có, nếu không thì lúc đổi status sang end_time)."""
+    end_ms = parse_schedule_ms(ps.get("end_time"))
+    if end_ms is not None:
+        return end_ms
+    return int(ps.get("status_updated_at", 0) or 0)
+
+
 def slugify_problemset_id(raw: str, existing_ids: set[str]) -> str:
     base = re.sub(r"[^a-zA-Z0-9_-]", "-", (raw or "").strip().lower())
     base = re.sub(r"-+", "-", base).strip("-_")
@@ -372,7 +431,14 @@ def is_problemset_unlocked(ps: dict, token: Optional[str]) -> bool:
         return True
     if not token:
         return False
-    return token in UNLOCK_TOKENS.get(ps["id"], set())
+    issued_at = UNLOCK_TOKENS.get(ps["id"], {}).get(token)
+    if issued_at is None:
+        return False
+    # Đã end thì token cũ (cấp trước giờ kết thúc) không còn giá trị:
+    # người dùng phải nhập lại mật khẩu để cấp token mới.
+    if derive_problemset_status(ps) == "end_time":
+        return issued_at >= problemset_lock_since_ms(ps)
+    return True
 
 
 def serialize_problemset(
@@ -388,7 +454,9 @@ def serialize_problemset(
         "date_time": ps.get("date_time", ""),
         "end_time": ps.get("end_time", ""),
         "tags": ps.get("tags", []),
-        "status": ps.get("status", "not_yet"),
+        # status luôn được tính theo lịch (nếu có đặt lịch), manual_status là giá trị lưu trong form.
+        "status": derive_problemset_status(ps),
+        "manual_status": ps.get("status", "not_yet"),
         "has_password": has_password,
         "problem_count": len(ps_problem_ids),
         "created_at": ps.get("created_at", 0),
@@ -493,17 +561,49 @@ class Submission(BaseModel):
     language: str  # cpp | c | python
     code: str
     time_limit: float = 1.0  # giây
+    # Submission được tách riêng theo problemset. Để trống khi làm bài ở chế độ "Bài tập khác".
+    problemset_id: str = ""
+
+
+def submissions_scope_dir(problem_id: str, problemset_id: str) -> Path:
+    """Thư mục submissions riêng cho từng problemset (tránh dùng lại lịch sử cũ)."""
+    scope = re.sub(r"[^a-zA-Z0-9_-]", "_", (problemset_id or "").strip()) or "unassigned"
+    return DATA_DIR / problem_id / "submissions" / scope
+
+
+def submission_files(problem_id: str, problemset_id: str) -> list[Path]:
+    subs_root = DATA_DIR / problem_id / "submissions"
+    if problemset_id:
+        scope_dir = submissions_scope_dir(problem_id, problemset_id)
+        return sorted(scope_dir.glob("*.json"), key=lambda x: x.name, reverse=True) if scope_dir.exists() else []
+
+    # Chế độ không thuộc problemset: ưu tiên file mới (submissions/unassigned),
+    # đồng thời hỗ trợ đọc các file submissions/<timestamp>.json của bản cũ.
+    by_name: dict[str, Path] = {}
+    if subs_root.exists():
+        for f in subs_root.glob("*.json"):
+            by_name[f.name] = f
+    unassigned_dir = submissions_scope_dir(problem_id, "")
+    if unassigned_dir.exists():
+        for f in unassigned_dir.glob("*.json"):
+            by_name[f.name] = f
+    return sorted(by_name.values(), key=lambda x: x.name, reverse=True)
 
 
 def save_submission(problem_id: str, sub: Submission, result: dict) -> dict:
-    p_dir = DATA_DIR / problem_id
-    subs_dir = p_dir / "submissions"
+    global _LAST_SUBMISSION_ID_MS
+    subs_dir = submissions_scope_dir(problem_id, sub.problemset_id or "")
     subs_dir.mkdir(parents=True, exist_ok=True)
-    ts = int(time.time() * 1000)
+    ts = max(int(time.time() * 1000), _LAST_SUBMISSION_ID_MS + 1)
     sid = f"{ts}"
+    while (subs_dir / f"{sid}.json").exists():
+        ts += 1
+        sid = f"{ts}"
+    _LAST_SUBMISSION_ID_MS = ts
     entry = {
         "id": sid,
         "problem_id": problem_id,
+        "problemset_id": sub.problemset_id or "",
         "language": sub.language,
         "time_limit": sub.time_limit,
         "code": sub.code,
@@ -516,18 +616,15 @@ def save_submission(problem_id: str, sub: Submission, result: dict) -> dict:
     return entry
 
 
-def load_submissions(problem_id: str) -> list[dict]:
-    p_dir = DATA_DIR / problem_id
-    subs_dir = p_dir / "submissions"
-    if not subs_dir.exists():
-        return []
+def load_submissions(problem_id: str, problemset_id: str = "") -> list[dict]:
     items = []
-    for f in sorted(subs_dir.glob("*.json"), key=lambda x: x.name, reverse=True):
+    for f in submission_files(problem_id, problemset_id):
         try:
             data = json.loads(f.read_text(encoding="utf-8"))
             items.append({
                 "id": data.get("id", f.stem),
                 "problem_id": problem_id,
+                "problemset_id": data.get("problemset_id", ""),
                 "language": data.get("language"),
                 "time_limit": data.get("time_limit"),
                 "overall": data.get("overall"),
@@ -537,6 +634,87 @@ def load_submissions(problem_id: str) -> list[dict]:
         except Exception:
             continue
     return items
+
+
+def all_submission_dirs(problem_id: str) -> list[tuple[str, Path]]:
+    """Mọi thư mục submission của 1 bài: (problemset_id, thư mục)."""
+    subs_root = DATA_DIR / problem_id / "submissions"
+    if not subs_root.exists():
+        return []
+    result = []
+    for child in sorted(subs_root.iterdir()):
+        if child.is_dir() and not child.name.startswith("."):
+            result.append(("" if child.name == "unassigned" else child.name, child))
+    return result
+
+
+def load_all_submissions(problem_id: str) -> list[dict]:
+    """Toàn bộ submission của bài trên mọi problemset (dùng để hiện lại bài cũ)."""
+    subs_root = DATA_DIR / problem_id / "submissions"
+    if not subs_root.exists():
+        return []
+    files: list[Path] = []
+    for child in subs_root.iterdir():
+        if child.is_dir():
+            files.extend(child.glob("*.json"))
+        elif child.suffix == ".json" and not child.name.startswith("."):
+            files.append(child)
+    items = []
+    for f in sorted(files, key=lambda p: p.name, reverse=True):
+        try:
+            data = json.loads(f.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        stored = data.get("problemset_id")
+        if stored:
+            ps_id = str(stored)
+        else:
+            ps_id = "" if f.parent == subs_root or f.parent.name == "unassigned" else f.parent.name
+        items.append({
+            "id": data.get("id", f.stem),
+            "problem_id": problem_id,
+            "problemset_id": ps_id,
+            "language": data.get("language"),
+            "time_limit": data.get("time_limit"),
+            "overall": data.get("overall"),
+            "created_at": data.get("created_at"),
+            "code_preview": "\n".join((data.get("code") or "").splitlines()[:10])[:600],
+        })
+    return items
+
+
+def current_scope_has_ac(problem_id: str, problemset_id: str) -> bool:
+    """Đã có ít nhất 1 AC trong problemset hiện tại cho bài này chưa."""
+    return any(s.get("overall") == "AC" for s in load_submissions(problem_id, problemset_id))
+
+
+def review_lock_state(problem_id: str, all_subs: Optional[list[dict]] = None) -> dict:
+    """Trạng thái khoá danh sách submission theo chu kỳ ôn tập (riêng cho từng bài).
+
+    Đếm mọi AC của bài trên tất cả problemset. Khi đã đạt ngưỡng và lần AC gần nhất
+    cách đây đủ số ngày cấu hình thì khoá. Nộp AC lại làm lần AC gần nhất mới -> mở khoá.
+    """
+    subs = all_subs if all_subs is not None else load_all_submissions(problem_id)
+    ac_times = [
+        int(s["created_at"])
+        for s in subs
+        if s.get("overall") == "AC" and str(s.get("created_at") or "").isdigit()
+    ]
+    ac_count = len(ac_times)
+    latest_ac_at = max(ac_times) if ac_times else None
+    lock_after_ms = REVIEW_LOCK_DAYS * 24 * 60 * 60 * 1000
+    locked = (
+        ac_count >= REVIEW_AC_THRESHOLD
+        and latest_ac_at is not None
+        and int(time.time() * 1000) - latest_ac_at >= lock_after_ms
+    )
+    return {
+        "review_locked": locked,
+        "review_ac_count": ac_count,
+        "latest_ac_at": latest_ac_at,
+        "review_threshold": REVIEW_AC_THRESHOLD,
+        "review_lock_after_days": REVIEW_LOCK_DAYS,
+    }
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -603,6 +781,7 @@ async def create_problemset(payload: ProblemsetCreate):
         "password_hash": password_hash,
         "password_salt": password_salt,
         "problem_ids": normalize_problem_ids(payload.problem_ids),
+        "status_updated_at": int(time.time() * 1000),
         "created_at": int(time.time() * 1000),
     }
     items.insert(0, entry)
@@ -622,6 +801,11 @@ async def get_problemset(ps_id: str, x_access_token: Optional[str] = Header(defa
     unlocked = is_problemset_unlocked(ps, x_access_token)
     data = serialize_problemset(ps, valid, include_problem_ids=unlocked)
     data["locked"] = not unlocked
+    data["unlocked_after_end"] = bool(
+        unlocked
+        and ps.get("password_hash")
+        and derive_problemset_status(ps) == "end_time"
+    )
     if unlocked:
         ps_problems = []
         for pid in ps.get("problem_ids", []):
@@ -644,16 +828,21 @@ async def unlock_problemset(ps_id: str, payload: ProblemsetUnlock):
     if not ps.get("password_hash"):
         valid = existing_problem_ids()
         data = serialize_problemset(ps, valid, include_problem_ids=True)
-        return {"ok": True, "token": "", "problemset": data}
+        return {"ok": True, "token": "", "problemset": data, "reunlocked": False}
 
     if not verify_password(payload.password, ps.get("password_hash", ""), ps.get("password_salt", "")):
         raise HTTPException(status_code=403, detail="Mật khẩu không đúng.")
 
     token = secrets.token_urlsafe(24)
-    UNLOCK_TOKENS.setdefault(ps_id, set()).add(token)
+    UNLOCK_TOKENS.setdefault(ps_id, {})[token] = int(time.time() * 1000)
     valid = existing_problem_ids()
     data = serialize_problemset(ps, valid, include_problem_ids=True)
-    return {"ok": True, "token": token, "problemset": data}
+    return {
+        "ok": True,
+        "token": token,
+        "problemset": data,
+        "reunlocked": data["status"] == "end_time",
+    }
 
 
 @app.put("/api/problemsets/{ps_id}")
@@ -679,6 +868,8 @@ async def update_problemset(ps_id: str, payload: ProblemsetUpdate):
         status = payload.status.strip()
         if status not in ALLOWED_PROBLEMSET_STATUSES:
             raise HTTPException(status_code=400, detail="Status không hợp lệ.")
+        if ps.get("status") != status:
+            ps["status_updated_at"] = int(time.time() * 1000)
         ps["status"] = status
     if payload.problem_ids is not None:
         ps["problem_ids"] = normalize_problem_ids(payload.problem_ids)
@@ -1063,6 +1254,7 @@ async def bulk_import_problems(
                 "password_hash": "",
                 "password_salt": "",
                 "problem_ids": imported_ids,
+                "status_updated_at": int(time.time() * 1000),
                 "created_at": int(time.time() * 1000),
             }
             items.insert(0, entry)
@@ -1409,21 +1601,70 @@ async def submit_code(sub: Submission):
         return result
 
 @app.get("/api/problems/{problem_id}/submissions")
-async def list_submissions(problem_id: str):
+async def list_submissions(problem_id: str, problemset_id: str = ""):
     p_dir = DATA_DIR / problem_id
     if not p_dir.exists():
         raise HTTPException(status_code=404, detail="Không tìm thấy bài tập.")
-    return {"problem_id": problem_id, "submissions": load_submissions(problem_id)}
+    current = load_submissions(problem_id, problemset_id)
+    all_subs = load_all_submissions(problem_id)
+    review = review_lock_state(problem_id, all_subs)
+    # Chế độ unassigned: không có "problemset hiện tại" để khoá -> hiện hết như cũ.
+    if not problemset_id:
+        return {
+            "problem_id": problem_id,
+            "problemset_id": "",
+            "submissions": current,
+            "current_unlocked": True,
+            "hidden_current_count": 0,
+            **review,
+        }
+
+    # Problemset cũ: hiện bình thường. Problemset hiện tại: ẩn cho tới khi có 1 AC.
+    unlocked = current_scope_has_ac(problem_id, problemset_id)
+    old = [s for s in all_subs if (s.get("problemset_id") or "") != problemset_id]
+    visible = old + (current if unlocked else [])
+    visible.sort(key=lambda s: s.get("created_at") or 0, reverse=True)
+    return {
+        "problem_id": problem_id,
+        "problemset_id": problemset_id,
+        "submissions": visible,
+        "current_unlocked": unlocked,
+        "hidden_current_count": 0 if unlocked else len(current),
+        **review,
+    }
 
 
 @app.get("/api/problems/{problem_id}/submissions/{submission_id}")
-async def get_submission(problem_id: str, submission_id: str):
+async def get_submission(problem_id: str, submission_id: str, problemset_id: str = ""):
     p_dir = DATA_DIR / problem_id
-    sub_file = p_dir / "submissions" / f"{Path(submission_id).name}.json"
-    if not sub_file.exists():
+    if not p_dir.exists():
+        raise HTTPException(status_code=404, detail="Không tìm thấy bài tập.")
+    filename = f"{Path(submission_id).name}.json"
+    sub_file = None
+    found_scope = ""
+
+    # Ưu tiên scope hiện tại (nếu có problemset), rồi đến file phẳng cũ (unassigned).
+    candidates = [submissions_scope_dir(problem_id, problemset_id) / filename]
+    if not problemset_id:
+        candidates.append(p_dir / "submissions" / filename)
+    sub_file = next((f for f in candidates if f.is_file()), None)
+    if sub_file is not None:
+        found_scope = problemset_id
+    else:
+        # Các problemset cũ vẫn đọc được bình thường.
+        for ps_id, directory in all_submission_dirs(problem_id):
+            candidate = directory / filename
+            if candidate.is_file():
+                sub_file = candidate
+                found_scope = ps_id
+                break
+
+    if sub_file is None:
         raise HTTPException(status_code=404, detail="Không tìm thấy submission.")
-    data = json.loads(sub_file.read_text(encoding="utf-8"))
-    return data
+    # Submission của problemset hiện tại chỉ mở sau khi có ít nhất 1 AC ở scope này.
+    if problemset_id and found_scope == problemset_id and not current_scope_has_ac(problem_id, problemset_id):
+        raise HTTPException(status_code=404, detail="Submission sẽ hiện sau khi bạn nộp AC 1 lần ở problemset này.")
+    return json.loads(sub_file.read_text(encoding="utf-8"))
 
 
 # Serve built React UI (single-process mode) when available.
