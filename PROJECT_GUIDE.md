@@ -8,7 +8,10 @@ Tài liệu này mô tả cấu trúc và cách hoạt động của dự án **
 - Kiến trúc:
   - **Frontend** (`local-oj-ui/`): React SPA, gọi API `/api/*`.
   - **Backend** (`local-oj/`): FastAPI phục vụ API + lưu test + biên dịch/chạy code.
-  - **Dữ liệu** (`local-oj/oj_data/`): lưu metadata bài và cặp test `.in/.out` trên đĩa.
+  - **Dữ liệu** (`local-oj/oj_data/`): lưu metadata bài, cặp test `.in/.out`, submissions, problemsets và mật khẩu quản lý (`management_password.txt`) trên đĩa.
+- **Bảo vệ quản lý**: tab Management (thêm/sửa bài, upload test/assets, tạo/sửa/xoá problemset) bị khoá bằng mật khẩu — chỉ host mới mở được.
+- **Queue chấm có giới hạn**: chỉ chấm 1 submission tại một thời điểm (có thể đặt 2 qua `JUDGE_MAX_CONCURRENT`), các submit đồng loạt xếp hàng thay vì chạy cùng lúc làm treo CPU (máy yếu / 40–60 học sinh nộp cùng lúc).
+- **Hỗ trợ `<bits/stdc++.h>` trên macOS**: tự chọn GNU GCC từ Homebrew (`g++-16`, `g++-15`...), hoặc dùng header tương thích `local-oj/compat/bits/stdc++.h` khi chỉ có Apple Clang.
 
 Luồng chính:
 1. Người dùng tạo bài và upload file `.zip` chứa test.
@@ -45,7 +48,7 @@ full_oj/
 │       ├── App.css
 │       ├── index.css
 │       ├── types.ts
-│       ├── CodeEditor.tsx    # editor code có syntax highlight + shortcut submit (Alt/Cmd+Enter) + auto-close ngoặc/ngoặc kép
+│       ├── CodeEditor.tsx    # editor code: syntax highlight, số dòng, shortcut submit, auto-close thông minh
 │       ├── Snow.tsx          # hiệu ứng tuyết nền
 │       ├── Fireworks.tsx     # pháo hoa khi AC toàn bộ test
 │       ├── BackgroundSlideshow.tsx # đổi ảnh nền mỗi 10s (opacity 0.33)
@@ -53,9 +56,12 @@ full_oj/
 └── local-oj/                 # BACKEND (FastAPI)
     ├── app.py
     ├── requirements.txt
+    ├── compat/
+    │   └── bits/stdc++.h     # header tương thích cho Apple Clang trên macOS
     ├── templates/
     │   └── index.html        # UI cũ (Jinja) dùng trực tiếp qua backend
     └── oj_data/              # dữ liệu bài + test + problemsets (tạo lúc chạy, gitignored)
+        ├── management_password.txt  # mật khẩu Management tự sinh (hoặc đặt qua MANAGEMENT_PASSWORD)
         ├── problemsets.json  # danh sách problemset (title, date_time, end_time, tags, status, status_updated_at, hash password, problem_ids)
         └── <problem_id>/
             ├── meta.txt
@@ -86,7 +92,7 @@ full_oj/
 - **Lint**: `oxlint`.
 - **Syntax highlighting**: `prismjs` (highlight cho C/C++/Python trong editor).
 - **Styling**: CSS thuần (`src/App.css`, `src/index.css`), không dùng UI library.
-- **Kiểu giao diện**: 1 trang (single-page) với 2 tab nội dung: **Gym** (giải đề: danh sách bài + đề + code + submit/kết quả + submissions) và **Management** (thêm bài/upload test/ảnh/PDF + quản lý bài). Có **dark/light theme**, **hiệu ứng tuyết** bật/tắt, **background slideshow** (đổi ảnh mỗi 10s, opacity 0.33) và **pháo hoa** khi pass hết test.
+- **Kiểu giao diện**: 1 trang (single-page) với 2 tab nội dung: **Gym** (giải đề: danh sách bài + đề + code + submit/kết quả + submissions) và **Management** (được khoá bằng mật khẩu host; sau khi mở khoá mới thêm bài/upload test/ảnh/PDF + quản lý bài/problemset). Có **dark/light theme**, **hiệu ứng tuyết** bật/tắt, **background slideshow** (đổi ảnh mỗi 10s, opacity 0.33) và **pháo hoa** khi pass hết test.
 
 ### 3.2. Chạy frontend bằng công cụ gì
 
@@ -114,7 +120,7 @@ Các script (trong `package.json`):
 
 - `src/main.tsx`: entry point, mount React vào `#root`, import `App`.
 - `src/App.tsx`: toàn bộ logic UI + gọi API (state, 2 tab Gym/Management, form upload, submit, lịch sử submission, theme/snow/fireworks).
-- `src/CodeEditor.tsx`: editor code (overlay highlight bằng Prism + textarea), hỗ trợ Tab, auto-indent, tự đóng cặp ngoặc `( [ { ' "` → `() [] {} '' ""` (kèm bọc vùng chọn, nhảy qua ngoặc đóng, xoá cặp bằng Backspace, Enter tách dòng giữa ngoặc), `Alt + Enter` / `Cmd + Enter` (macOS) để submit.
+- `src/CodeEditor.tsx`: editor code (overlay highlight bằng Prism + textarea + cột số dòng đồng bộ cuộn), hỗ trợ `Tab` / `Shift+Tab` (thụt/bỏ thụt cả đoạn), auto-indent, tự đóng cặp ngoặc `( [ { ' "` → `() [] {} '' ""` **chỉ khi không nằm trong chuỗi/comment và không đứng ngay trước một từ** (kèm bọc vùng chọn, nhảy qua ngoặc đóng, xoá cặp bằng Backspace, Enter tách dòng giữa ngoặc), không chặn IME/Undo-Redo, `Alt + Enter` / `Cmd + Enter` (macOS) để submit.
 - `src/CodeViewer.tsx`: xem code submission dạng read-only có highlight Prism + line numbers.
 - `src/Snow.tsx`: hiệu ứng tuyết canvas (có thể bật/tắt).
 - `src/Fireworks.tsx`: canvas pháo hoa chúc mừng khi `overall === "AC"` và mọi test đều AC (tự tắt sau ~4.5s).
@@ -158,6 +164,7 @@ Các script (trong `package.json`):
 - `unlockedTokens`: map `problemset_id -> token` mở khoá (sessionStorage `local-oj-ps-tokens` + cookie `local-oj-session`).
 - `reunlockedPsIds`: map đánh dấu problemset đã **nhập lại mật khẩu sau khi end** (token cũ không còn dùng được).
 - `sessionRestored`: chặn ghi cookie trước khi khôi phục xong trạng thái lúc mount (tránh ghi đè cookie bằng state rỗng).
+- `managementToken` / `managementUnlocked` / `mgmtPasswordInput` / `mgmtUnlockMsg` / `mgmtUnlocking`: khoá tab Management bằng mật khẩu host (token lưu `localStorage` key `local-oj-management-token`, kiểm tra lại bằng `GET /api/management/status` lúc mount).
 - `showFireworks`: bật/tắt pháo hoa chúc mừng (tự tắt sau 4.5s bằng `useEffect`).
 - `problems`: danh sách bài (`ProblemSummary[]`).
 - `selectedProblem`: bài đang chọn (`ProblemDetail | null`).
@@ -187,16 +194,19 @@ Các script (trong `package.json`):
 - `handleLanguageChange(newLang)`: đổi ngôn ngữ và đặt lại `code` theo template tương ứng.
 - `toggleAsset(url)`: bật/tắt preview của 1 ảnh/PDF trong chi tiết bài.
 - `CodeEditor` xử lý phím trong editor:
-  - `Tab`: chèn 4 dấu cách.
+  - `Tab` / `Shift+Tab`: chèn / bỏ 4 dấu cách; có vùng chọn thì thụt/bỏ thụt cả đoạn.
   - `Enter`: auto-indent theo dòng hiện tại.
-  - Gõ `(`, `[`, `{`, `'`, `"`: tự chèn cặp đóng tương ứng `()`, `[]`, `{}`, `''`, `""` và đặt con trỏ ở giữa (nếu có bôi đen sẽ bọc vùng chọn).
+  - Gõ `(`, `[`, `{`, `'`, `"`: tự chèn cặp đóng tương ứng `()`, `[]`, `{}`, `''`, `""` và đặt con trỏ ở giữa (nếu có bôi đen sẽ bọc vùng chọn) — **chỉ khi con trỏ không nằm trong chuỗi/comment và không đứng ngay trước ký tự chữ/số**.
   - Gõ `)`, `]`, `}`, `'`, `"` khi ký tự kế tiếp trùng ký tự đóng: nhảy qua (skip) thay vì chèn thêm.
   - `Backspace` giữa một cặp rỗng (`()`, `[]`, `{}`, `''`, `""`): xoá cả cặp.
   - `Enter` giữa cặp ngoặc `()`, `[]`, `{}`: tách thành 3 dòng và giữ indent.
+  - Không chặn IME (gõ tiếng Việt/Trung) và Undo/Redo (`Ctrl/Cmd+Z`, `Ctrl/Cmd+Y`).
   - `Alt + Enter` hoặc `Cmd + Enter` (macOS): gọi `onSubmitShortcut()` -> `handleCodeSubmit()` nếu không đang chấm.
 - `handleUploadSubmit(e)`: form Management, gửi `FormData` gồm `problem_id`, `title`, `statement`, `zip_file`, nhiều `images` và nhiều `pdf_files` tới `POST /api/problems`; reset form, reload danh sách, tự chọn bài vừa tạo.
 - `handleUploadImagesForSelected(e)` / `handleUploadPdfsForSelected(e)`: gửi `POST /api/problems/{id}/images` hoặc `/pdfs`, refresh chi tiết bài + danh sách.
 - `handleCodeSubmit()`: `POST /api/submit` với `{ problem_id, problemset_id, language, code, time_limit }` (`problemset_id` lấy từ `activeProblemset?.id`, để trống khi làm bài unassigned); hiển thị kết quả, reload **submission theo đúng problemset**, lưu `submission_id`, bật pháo hoa nếu AC toàn bộ test. `fetchSubmissionDetail()` cũng gửi `problemset_id` để chỉ đọc được submission trong scope hiện tại.
+- `handleManagementUnlock()`: `POST /api/management/unlock` với `{ password }`; lưu token trả về vào `localStorage`, verify bằng `GET /api/management/status`, và nạp lại `GET /api/problemsets/manage` với header `X-Management-Token`.
+- `handleManagementLock()` / `mgmtFetch()`: xoá token, đưa tab Management về màn hình nhập mật khẩu; mọi request quản lý đều đi qua `mgmtFetch()` để tự gắn `X-Management-Token` và tự khoá nếu nhận `401`.
 
 #### Hiển thị kết quả
 - Banner chúc mừng + pháo hoa khi `overall === "AC"`.
@@ -224,10 +234,14 @@ Các script (trong `package.json`):
 - **Server chạy app**: Uvicorn (ASGI).
 - **Template engine**: Jinja2 (dùng cho UI cũ ở `templates/index.html`).
 - **Upload file**: `python-multipart` (cần cho `UploadFile`/form).
-- **Chấm bài**: dùng `subprocess` để gọi trình biên dịch/chạy (`g++`, `gcc`, `python3`).
+- **Chấm bài**: dùng `subprocess` để gọi trình biên dịch/chạy (`CPP_COMPILER_CMD`, `C_COMPILER_CMD`, `python3`); tự nhận diện compiler hỗ trợ `<bits/stdc++.h>` (xem mục 4.10).
 - **Lưu trữ**: filesystem (`oj_data/`), không dùng database.
 
-> Lưu ý: repo hiện chưa có `requirements.txt`/`pyproject.toml`. Cài tối thiểu: `fastapi uvicorn jinja2 python-multipart`.
+> Biến môi trường cấu hình (trong `local-oj/app.py`, xem thêm `docker-compose.yml`):
+> - `JUDGE_MAX_CONCURRENT` (mặc định `1`, khuyến nghị `1–2`): số submission chấm đồng thời.
+> - `MANAGEMENT_PASSWORD`: mật khẩu tab Management do host đặt. Nếu không đặt, backend tự tạo mật khẩu ngẫu nhiên, lưu tại `local-oj/oj_data/management_password.txt` (gitignored) và **in ra terminal khi khởi động**.
+> - `CPP_COMPILER` / `C_COMPILER`: chỉ định rõ trình biên dịch C++/C (tuỳ chọn; mặc định tự chọn).
+> - `JUDGE_MODE` (`local` | `docker`), `RUNNER_IMAGE`, `RUNNER_MEMORY`, `RUNNER_CPUS`, `RUNNER_PIDS`.
 
 ### 4.2. Chạy backend như thế nào
 
@@ -250,8 +264,9 @@ cd /home/elliot/full_oj
 ```
 
 Yêu cầu môi trường để chấm:
-- `g++` (C++17), `gcc` (C17), `python3` có trong PATH.
-- Chạy trên Linux/WSL thuận tiện nhất (code dùng `subprocess` trực tiếp).
+- Trình biên dịch C++17/C17 và `python3` có trong PATH. Trên Linux (Docker): `g++` / `gcc` của GNU. Trên macOS: `/usr/bin/g++` là Apple Clang (không có `<bits/stdc++.h>`), backend tự ưu tiên `g++-N` từ Homebrew (`brew install gcc`) hoặc dùng shim `local-oj/compat/bits/stdc++.h` (xem mục 4.10).
+- `./run.sh` tự build lại frontend khi `src/` mới hơn `dist`, tự cảnh báo nếu cổng 8000 còn server cũ, và in gợi ý về mật khẩu Management.
+- **Sau khi sửa `app.py` / `App.tsx`, phải dừng server cũ rồi chạy lại `./run.sh`**; nếu không, browser gọi `POST /api/management/unlock` sẽ nhận `405 Method Not Allowed` vì process cũ chưa có endpoint này.
 
 ### 4.3. Mô hình dữ liệu (API)
 
@@ -287,6 +302,17 @@ Khi upload ZIP:
 #### `GET /` (HTML)
 - Nếu tồn tại `local-oj-ui/dist/index.html`: trả bản build React (single-process mode), Spa fallback mọi path không phải `/api/*`.
 - Ngược lại trả `templates/index.html` (UI Jinja cũ).
+
+#### `POST /api/management/unlock` (JSON)
+- Body `{ password }`. Xác thực mật khẩu quản lý của host (`MANAGEMENT_PASSWORD` hoặc file `management_password.txt`); sai trả `403`, đúng trả `{ ok: true, token }`.
+- Token được gửi qua header **`X-Management-Token`** cho mọi endpoint quản lý; hết hạn sau 7 ngày không hoạt động (mỗi request hợp lệ gia hạn).
+
+#### `GET /api/management/status`
+- Kiểm tra token trong `X-Management-Token`, trả `{ unlocked: boolean }` để frontend khôi phục trạng thái mở khoá sau khi reload.
+
+> **Tất cả endpoint thay đổi dữ liệu bên dưới đều yêu cầu `X-Management-Token` hợp lệ (thiếu/sai → `401`)**:
+> `POST/PUT/DELETE /api/problemsets*`, `GET /api/problemsets/manage`, `POST /api/problems`, `POST /api/problems/bulk-import`, `POST /api/problems/{id}/tests`, `PUT /api/problems/{id}`, `POST /api/problems/{id}/images`, `POST /api/problems/{id}/pdfs`.
+> Các endpoint đọc công khai (`GET /api/problems`, `GET /api/problems/{id}`, `GET /api/problemsets`, `GET /api/problems/{id}/assets/...`, `POST /api/submit`, submissions) **không** cần token để học sinh vẫn làm bài bình thường.
 
 #### `GET /api/problemsets`
 - Trả danh sách problemset công khai (`ProblemsetSummary[]`), không trả `password_hash`/`password_salt`, không lộ `problem_ids` nếu problemset đang đặt mật khẩu.
@@ -491,6 +517,31 @@ Khoá mật khẩu sau khi end:
 - Tính AC theo **từng bài trong từng problemset**: AC ở bài A/set X không mở submission của bài B/set X, và AC ở set Y không mở submission của set X.
 - Ngoài ra, khối Submissions có nút **"Ẩn danh sách"/"Hiện danh sách"** để thu gọn/mở toàn bộ nội dung (độc lập với cơ chế khoá ở trên và với nút "Xem code" từng item); trạng thái này nằm trong cookie `local-oj-session` (`submissionsVisible`) nên reload vẫn giữ nguyên (xem mục (20)).
 
+### 4.9. Queue chấm có giới hạn & khoá Management
+
+#### Queue chấm (chống quá tải CPU khi 40–60 học sinh nộp cùng lúc)
+- `POST /api/submit` **không** chạy biên dịch/chấm trực tiếp trên event loop nữa: tách thành `_run_submission()` chạy qua `asyncio.to_thread(...)`, được bảo vệ bởi `asyncio.Semaphore(JUDGE_MAX_CONCURRENT)`.
+- `JUDGE_MAX_CONCURRENT` mặc định `1` (an toàn cho CPU đời cũ như Intel Core i7-7xxx); có thể đặt `2` nếu máy đủ mạnh. Các submission vượt giới hạn sẽ **xếp hàng chờ** thay vì chạy đồng loạt; chờ quá 300 giây trả `503`.
+- Semanticaphore được tạo theo event loop hiện tại (`_get_judge_semaphore()`) để tránh lỗi khi reload/restart uvicorn.
+
+#### Khoá Management (chỉ host thêm/sửa bài và problemset)
+- Frontend: vào tab **Management** sẽ thấy màn hình khoá 🔒 yêu cầu mật khẩu. Sau khi nhập đúng, token lưu ở `localStorage` (`local-oj-management-token`); có nút **"Khoá lại"** trên thanh sub-tab. Token hết hạn/backend restart → tự trả về màn hình nhập mật khẩu.
+- Backend: hàm `require_management` (FastAPI `Depends`) kiểm tra header `X-Management-Token` trong `MANAGEMENT_TOKENS` (lưu memory, TTL 7 ngày).
+- Mật khẩu: ưu tiên biến môi trường `MANAGEMENT_PASSWORD`; nếu không có thì tự sinh lần đầu, ghi vào `local-oj/oj_data/management_password.txt` (quyền `0600`, gitignored) và in ra log khi khởi động. Muốn đổi mật khẩu: đặt `MANAGEMENT_PASSWORD` rồi restart (token cũ tự vô hiệu).
+- **Vì sao phải nhập mật khẩu Management?** Đây là yêu cầu bảo vệ: chỉ host mới được thêm/sửa bài, upload test/ảnh/PDF và chỉnh problemset; học sinh chỉ dùng tab Gym (đọc đề, submit, xem lịch sử). Mật khẩu `Y8ZGDuF04_VG` đã được tự sinh lần đầu khi import `app.py` và lưu tại `local-oj/oj_data/management_password.txt`. Nếu muốn dùng mật khẩu dễ nhớ: `MANAGEMENT_PASSWORD=my-secret ./run.sh`, hoặc xoá file `management_password.txt` rồi restart để tạo mật khẩu mới (được in ra terminal).
+- **Lỗi `405 Method Not Allowed` khi đăng nhập Management**: không phải sai mật khẩu — process uvicorn **cũ** vẫn còn chạy trên cổng 8000 (chưa có `POST /api/management/unlock`, nên FastAPI trả `405`/`404` từ route fallback). Cách xử lý: dừng process cũ (`Ctrl+C` hoặc `kill <PID>` từ `lsof -i :8000`) rồi chạy lại `./run.sh`. Từ bản fix này, UI hiển thị riêng thông báo "Backend chưa được khởi động lại (405/404)" thay vì báo "Sai mật khẩu", và `run.sh` cảnh báo sớm nếu cổng 8000 đã có process.
+- Reload trang: `GET /api/management/status` được gọi lúc mount để xác thực token trong `localStorage`; token hết hạn hoặc backend restart → tự về màn hình khoá.
+
+### 4.10. Biên dịch C++ `<bits/stdc++.h>` trên macOS
+
+- **Nguyên nhân**: trên macOS, `/usr/bin/g++` thực chất là **Apple Clang** (không phải GNU GCC) và **không đi kèm** header GCC-only `<bits/stdc++.h>`, nên code CSES/contest dùng `#include <bits/stdc++.h>` báo `fatal error: 'bits/stdc++.h' file not found` (verdict `CE`). Trên Linux/Docker (`g++` của GNU) header này có sẵn nên không lỗi.
+- **Cách fix trong `local-oj/app.py`** (không cần cài thêm gì nếu đã có Homebrew GCC; trên máy này có `/opt/homebrew/bin/g++-16`):
+  - `_detect_cpp_compiler()` kiểm tra thực tế từng ứng viên bằng lệnh biên dịch thử `#include <bits/stdc++.h>` (`-fsyntax-only`).
+  - Thứ tự ưu tiên: `CPP_COMPILER` (nếu đặt) → GNU GCC Homebrew `/opt/homebrew/bin/g++-*`, `/usr/local/bin/g++-*`, `/opt/local/bin/g++-*` (sắp theo số phiên bản giảm dần) → `g++` / `clang++` / `c++`.
+  - Nếu **không có compiler nào** hỗ trợ sẵn (chỉ có Apple Clang), tự thêm `-I <local-oj/compat>` để dùng `local-oj/compat/bits/stdc++.h` (shim include toàn bộ header chuẩn C++17, từng header bọc `#if __has_include(...)`).
+  - Kết quả lưu ở `CPP_COMPILER_CMD` (và `C_COMPILER_CMD`), dùng trong `_run_submission()`; log `[Local OJ] C++ compiler: ...` in lúc khởi động để biết đang dùng compiler nào.
+- **Nếu muốn tự cài GNU GCC trên macOS**: `brew install gcc` rồi restart `./run.sh` (backend sẽ tự chọn `g++-N` mới nhất). Docker runner (`Dockerfile.runner`) dùng Debian `g++` nên vẫn có `<bits/stdc++.h>` nguyên bản.
+
 ---
 
 ## 5. Lưu ý / giới hạn (quan trọng khi dùng cá nhân)
@@ -498,10 +549,12 @@ Khoá mật khẩu sau khi end:
 - **Không sandbox**: code người dùng được chạy trực tiếp trên máy bằng `subprocess` (có thể đọc/xoá file, gọi mạng...). Chỉ dùng cho bản thân/máy tin cậy.
 - **Timeout chỉ cho từng process run**: không giới hạn CPU/RAM/memory; chương trình có thể fork/process con.
 - **Compile timeout**: C/C++ compile giới hạn 10s.
-- **Không có queue/isolate**: nhiều lần submit cùng lúc có thể tranh tài nguyên.
+- **Queue chấm có giới hạn (đã thêm)**: `JUDGE_MAX_CONCURRENT` mặc định `1` (tối đa `2`), dùng `asyncio.Semaphore` + `asyncio.to_thread` nên các request dư xếp hàng chứ không chạy đồng loạt; chờ quá 300s trả 503. **Vẫn chưa có sandbox/isolate hoàn toàn** khi `JUDGE_MODE=local` (dùng `JUDGE_MODE=docker` để cô lập).
 - **Dữ liệu local**: bài/test nằm trong `local-oj/oj_data/` (nên backup nếu cần).
 - **Upload ZIP replace**: upload cùng `problem_id` sẽ ghi đè bài cũ (kể cả thư mục `submissions/` của bài đó).
 - **Submission theo problemset**: cùng 1 bài dùng lại ở 2 problemset sẽ có 2 lịch sử nộp riêng. Submission của problemset **cũ vẫn hiện** khi xem bài ở set khác; submission của problemset **hiện tại bị ẩn** cho tới khi nộp AC 1 lần trong set đó (xem mục 4.8).
+- **Server cũ trên cổng 8000**: sau khi cập nhật code, phải restart uvicorn nếu không sẽ gặp `405/404` ở `/api/management/unlock` và UI/API lệch phiên bản (`./run.sh` có cảnh báo phát hiện sớm).
+- **macOS + `<bits/stdc++.h>`**: tự động xử lý (xem mục 4.10). Nếu vẫn `CE`, kiểm tra dòng `[Local OJ] C++ compiler:` trong terminal và thử `CPP_COMPILER=/opt/homebrew/bin/g++-16 ./run.sh`.
 - **Cookie phiên**: `local-oj-session` chỉ lưu trạng thái UI + token mở khoá ở phía browser (7 ngày, `SameSite=Lax`); token vẫn nằm trong memory backend nên restart backend phải nhập lại mật khẩu. Problemset đã end tự động vô hiệu token cũ dù cookie còn.
 
 ## 6. Ý tưởng mở rộng (nếu cần)
@@ -743,6 +796,59 @@ Yêu cầu: "add hide and show feature for submission part" — tách biệt v�
 - **`App.css`**: thêm `.submissions-header-title` (flex, gap 8px) và `.submissions-toggle-btn` (border/padding như `.submission-view-btn`), giữ badge sát tiêu đề còn nút nằm bên phải.
 - **Backend**: không đổi (chỉ là UI collapse; dữ liệu vẫn được fetch đúng như mục (19)).
 - **Kiểm tra**: `npm --prefix local-oj-ui run lint` (0 warning) OK; `npm --prefix local-oj-ui run build` OK.
+
+### 21) Queue chấm tối đa 1–2 submission + khoá Management bằng mật khẩu + sửa Code Editor
+
+Ba yêu cầu xử lý (máy CPU Intel gen 7, 40–60 học sinh dùng cùng lúc):
+
+#### (1) Giới hạn queue chấm (chống treo CPU)
+- **Backend `local-oj/app.py`**:
+  - Thêm `JUDGE_MAX_CONCURRENT` (mặc định `1`, đặt `2` nếu máy khỏe) + `_get_judge_semaphore()` (`asyncio.Semaphore` gắn với event loop hiện tại).
+  - Tách phần biên dịch/chạy test từ `submit_code()` sang `_run_submission()`; `POST /api/submit` giờ `await asyncio.wait_for(sem.acquire(), timeout=300)` rồi `await asyncio.to_thread(_run_submission, sub)`, `finally: sem.release()`. Quá 300s chờ → `503`.
+  - `docker-compose.yml`: thêm `JUDGE_MAX_CONCURRENT` (default `1`) và `MANAGEMENT_PASSWORD`.
+- **Kiểm tra**: chạy 4 submit Python `sleep(0.3)` đồng thời qua uvicorn thật → cả 4 `AC`, tổng thời gian ~1.4s (tuần tự theo queue), không chạy cùng lúc.
+
+#### (2) Khoá Management bằng mật khẩu
+- **Backend `local-oj/app.py`**:
+  - Thêm `MANAGEMENT_PASSWORD` (env) hoặc tự sinh mật khẩu ngẫu nhiên lưu `oj_data/management_password.txt` + in ra terminal lúc khởi động.
+  - Thêm `POST /api/management/unlock`, `GET /api/management/status`, `MANAGEMENT_TOKENS` (TTL 7 ngày, gia hạn khi dùng) và dependency `require_management` (`X-Management-Token`).
+  - Gắn `Depends(require_management)` vào mọi endpoint quản lý: `GET /api/problemsets/manage`, `POST/PUT/DELETE /api/problemsets*`, `POST /api/problems`, `/bulk-import`, `PUT /api/problems/{id}`, `POST .../tests`, `.../images`, `.../pdfs`.
+- **Frontend (`App.tsx`, `i18n.ts`, `App.css`)**:
+  - State mới `managementToken`, `managementUnlocked`, `mgmtPasswordInput`, `mgmtUnlockMsg`, `mgmtUnlocking`; `handleManagementUnlock()`, `handleManagementLock()`, `mgmtFetch()` (tự gắn header, tự khoá khi `401`); check `GET /api/management/status` lúc mount.
+  - Tab Management khi chưa mở khoá chỉ render thẻ 🔒 nhập mật khẩu; khi mở rồi có nút **"Khoá lại"**.
+  - Thêm key i18n `mgmt*` cho VI / EN / 繁中 và CSS `.mgmt-lock-*`, `.form-error`, `.form-success`.
+
+#### (3) Sửa Code Editor bị "clunky"
+- **Frontend `local-oj-ui/src/CodeEditor.tsx` + `App.css`**:
+  - Thêm **cột số dòng** (`.code-editor-gutter`) đồng bộ cuộn dọc với textarea; dùng `line-height: 22px` cố định cho cả 3 lớp (gutter/highlight/textarea), `wrap="off"`, font/padding khớp nhau, eliminate `margin-bottom: 10px` và focus outline của rule `textarea` toàn cục.
+  - Hiện placeholder khi editor trống (trước đây text `color: transparent` nên không thấy placeholder).
+  - Chuẩn hoá `\r\n` / `\r` về `\n`, bỏ `"\n"` thừa luôn nối vào cuối highlight (chỉ thêm 1 dấu cách nếu kết thúc bằng `\n`) → không lệch dòng cuối.
+  - Nhận diện **IME / Undo-Redo** (`isComposing`, `keyCode 229`, Ctrl/Cmd+Z/Y) không chặn phím của trình gõ tiếng Việt/Undo.
+  - Auto-close ngoặc/ngoặc kép **thông minh hơn**: không tự chèn cặp khi đang ở trong chuỗi/comment hoặc ngay trước ký tự chữ/số (`if (|x > 0)`, `printf("it's|")`...); nhảy qua dấu đóng chuỗi hợp lý.
+  - Thêm `Shift+Tab` bỏ thụt lề và `Tab` với vùng chọn thụt cả đoạn; giữ nguyên Tab/Enter auto-indent, tự đóng `() [] {} '' ""`, Backspace xoá cặp rỗng, `Alt/Cmd+Enter` submit.
+- **Kiểm tra**: `python3 -m py_compile local-oj/app.py` OK; `npm --prefix local-oj-ui run build` OK; `npm --prefix local-oj-ui run lint` (0 warning) OK; test API bằng uvicorn + `DATA_DIR` tạm: 401 khi chưa unlock, 403 sai mật khẩu, 200 sau unlock, queue 4 submit tuần tự — tất cả pass.
+
+### 22) Đăng nhập Management bị `405` / giải thích mật khẩu + sửa `<bits/stdc++.h>` trên macOS
+
+#### Vấn đề 1: "Tại sao phải nhập mật khẩu `Y8ZGDuF04_VG`? Tại sao 405 Method Not Allowed, không đăng nhập được Management?"
+- **Giải thích mật khẩu**: theo yêu cầu khoá Management để chỉ host thêm/sửa bài, backend tự sinh mật khẩu ngẫu nhiên lần đầu khởi động và lưu tại `local-oj/oj_data/management_password.txt` (`Y8ZGDuF04_VG`, quyền `0600`). Đặt mật khẩu riêng bằng `MANAGEMENT_PASSWORD=... ./run.sh`; muốn tạo mật khẩu khác thì xoá file trên rồi restart.
+- **Nguyên nhân 405**: process uvicorn đang chạy trên `127.0.0.1:8000` (PID 80656, khởi động 14:40) là **code cũ**, chưa có route `POST /api/management/unlock` (openapi lúc đó chỉ có 17 path, không có `/api/management/*`). Browser gửi POST tới route fallback `GET /{full_path:path}` → FastAPI trả `405 Method Not Allowed` (`allow: GET`), UI lại hiển thị chung "Sai mật khẩu quản lý" nên rất khó hiểu.
+- **Cách fix**:
+  - Restart server với code mới (đã dừng PID 80656 và chạy lại `./run.sh` → `POST /api/management/unlock` trả `200`, `/api/management/status` trả `{"unlocked":true}`).
+  - `local-oj-ui/src/App.tsx`: nếu unlock nhận `405`/`404` hoặc lỗi mạng → hiện thông báo riêng `mgmtServerOutdated` ("Backend chưa được khởi động lại... chạy lại ./run.sh") thay vì báo sai mật khẩu; bổ sung kiểm tra `GET /api/management/status` lúc mount để khôi phục token `localStorage`.
+  - `local-oj-ui/src/i18n.ts`: thêm key `mgmtServerOutdated` cho VI / EN / 繁中.
+  - `run.sh`: tự build lại frontend khi `src/` mới hơn `dist`, cảnh báo nếu cổng 8000 còn process cũ, in gợi ý đặt `MANAGEMENT_PASSWORD`.
+
+#### Vấn đề 2: macOS không biên dịch được `#include <bits/stdc++.h>` cho C++
+- **Nguyên nhân**: `/usr/bin/g++` trên macOS là Apple Clang 21 (`Apple clang version 21.0.0`, target `arm64-apple-darwin`), **không có** `bits/stdc++.h` (header riêng của GNU libstdc++); thử biên dịch trực tiếp cho `fatal error: 'bits/stdc++.h' file not found`. Máy có sẵn Homebrew GCC 16 tại `/opt/homebrew/bin/g++-16` (có `/opt/homebrew/Cellar/gcc/16.2.0/include/c++/16/.../bits/stdc++.h`).
+- **Cách fix**:
+  - Thêm `local-oj/compat/bits/stdc++.h`: shim include các header chuẩn C++17 (mỗi cái bọc `#if __has_include(...)`) để Apple Clang biên dịch được code dùng `<bits/stdc++.h>`.
+  - `local-oj/app.py`: thêm `_compiler_supports_bits_stdcpp()`, `_detect_cpp_compiler()`, `CPP_COMPILER_CMD`, `C_COMPILER_CMD`; ưu tiên `CPP_COMPILER` → Homebrew `g++-N` → `g++`/`clang++`, fallback thêm `-I local-oj/compat`. Dùng trong `_run_submission()` thay vì hardcode `"g++"`. Log compiler lúc startup.
+- **Kiểm tra**:
+  - `py_compile`, `npm run build`, `npm run lint` đều pass.
+  - Test API với `DATA_DIR` tạm + `CPP_COMPILER=/usr/bin/g++` (bắt buộc dùng shim): submit C++ `<bits/stdc++.h>` (`vector`, `sort`, `accumulate`) → `AC`; unlock `403/200`, status `unlocked: true`.
+  - Test mặc định (tự chọn `/opt/homebrew/bin/g++-16`): cùng đoạn C++ → `AC`; `401` chưa unlock, `403` sai mật khẩu, `200` đúng mật khẩu.
+  - Test trên server thật cổng 8000 sau restart: `POST /api/management/unlock` → `200 OK`.
 
 ### problem_meet
 

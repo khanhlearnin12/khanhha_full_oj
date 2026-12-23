@@ -155,6 +155,71 @@ export default function App() {
   const [showFireworks, setShowFireworks] = useState<boolean>(false);
 
   // 0. State quản lý Problemsets (Lobby trước khi vào Problems)
+  const MGMT_TOKEN_KEY = "local-oj-management-token";
+  const [managementToken, setManagementToken] = useState<string>(() => localStorage.getItem(MGMT_TOKEN_KEY) || "");
+  const [managementUnlocked, setManagementUnlocked] = useState<boolean>(false);
+  const [mgmtPasswordInput, setMgmtPasswordInput] = useState<string>("");
+  const [mgmtUnlockMsg, setMgmtUnlockMsg] = useState<{ text: string; isError: boolean } | null>(null);
+  const [mgmtUnlocking, setMgmtUnlocking] = useState<boolean>(false);
+
+  const authHeaders = (
+    extra: Record<string, string> = {},
+    token: string = managementToken,
+  ): Record<string, string> =>
+    token ? { ...extra, "X-Management-Token": token } : extra;
+
+  const handleManagementUnlock = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    setMgmtUnlocking(true);
+    setMgmtUnlockMsg(null);
+    try {
+      const res = await fetch("/api/management/unlock", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password: mgmtPasswordInput }),
+      });
+      if (!res.ok) {
+        // 405/404 = server đang chạy code cũ (chưa có endpoint unlock) -> cần restart backend.
+        const msg = res.status === 405 || res.status === 404
+          ? t(locale, "mgmtServerOutdated")
+          : t(locale, "mgmtWrongPassword");
+        setMgmtUnlockMsg({ text: msg, isError: true });
+        return;
+      }
+      const data = await res.json();
+      const token = String(data.token || "");
+      setManagementToken(token);
+      localStorage.setItem(MGMT_TOKEN_KEY, token);
+      setManagementUnlocked(true);
+      setMgmtPasswordInput("");
+      setMgmtUnlockMsg({ text: t(locale, "mgmtUnlocked"), isError: false });
+      // refreshAllData() chạy với state token cũ trong closure -> truyền token mới trực tiếp
+      const manageRes = await fetch("/api/problemsets/manage", {
+        headers: authHeaders({}, token),
+      });
+      if (manageRes.ok) setManageProblemsets(await manageRes.json());
+    } catch {
+      setMgmtUnlockMsg({ text: t(locale, "mgmtServerOutdated"), isError: true });
+    } finally {
+      setMgmtUnlocking(false);
+    }
+  };
+
+  const handleManagementLock = () => {
+    setManagementToken("");
+    localStorage.removeItem(MGMT_TOKEN_KEY);
+    setManagementUnlocked(false);
+    setMgmtPasswordInput("");
+    setMgmtUnlockMsg(null);
+  };
+
+  const mgmtFetch = async (input: string, init: RequestInit = {}): Promise<Response> => {
+    const extraHeaders = (init.headers || {}) as Record<string, string>;
+    const res = await fetch(input, { ...init, headers: authHeaders(extraHeaders) });
+    if (res.status === 401) handleManagementLock();
+    return res;
+  };
+
   const [problemsets, setProblemsets] = useState<ProblemsetSummary[]>([]);
   const [manageProblemsets, setManageProblemsets] = useState<ProblemsetSummary[]>([]);
   const [unassignedProblems, setUnassignedProblems] = useState<ProblemSummary[]>([]);
@@ -278,6 +343,30 @@ export default function App() {
     }
   }, [unlockedTokens]);
 
+  useEffect(() => {
+    const check = async () => {
+      if (!managementToken) {
+        setManagementUnlocked(false);
+        return;
+      }
+      try {
+        const res = await fetch("/api/management/status", {
+          headers: { "X-Management-Token": managementToken },
+        });
+        const data = await res.json();
+        setManagementUnlocked(!!data.unlocked);
+        if (!data.unlocked) {
+          localStorage.removeItem(MGMT_TOKEN_KEY);
+          setManagementToken("");
+        }
+      } catch {
+        // nếu backend chưa có endpoint (dev cũ) thì coi như chưa mở khoá
+        setManagementUnlocked(false);
+      }
+    };
+    void check();
+  }, [managementToken]);
+
   // Lấy danh sách bài tập & problemsets khi mở trang
   const fetchProblems = async () => {
     const res = await fetch("/api/problems");
@@ -298,10 +387,13 @@ export default function App() {
   };
 
   const fetchManageProblemsets = async () => {
-    const res = await fetch("/api/problemsets/manage");
+    const res = await mgmtFetch("/api/problemsets/manage");
     if (res.ok) {
       const data: ProblemsetSummary[] = await res.json();
       setManageProblemsets(data);
+    } else if (res.status === 401) {
+      handleManagementLock();
+      setManageProblemsets([]);
     }
   };
 
@@ -506,7 +598,7 @@ export default function App() {
   const handleCreateProblemset = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     setPsMsg(null);
-    const res = await fetch("/api/problemsets", {
+    const res = await mgmtFetch("/api/problemsets", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -554,7 +646,7 @@ export default function App() {
   const handleUpdateProblemset = async () => {
     if (!editingPsId) return;
     setEditPsMsg(null);
-    const res = await fetch(`/api/problemsets/${editingPsId}`, {
+    const res = await mgmtFetch(`/api/problemsets/${editingPsId}`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -609,7 +701,7 @@ export default function App() {
 
   const handleDeleteProblemset = async (ps: ProblemsetSummary) => {
     if (!window.confirm(t(locale, "confirmDeleteProblemset", { title: ps.title }))) return;
-    const res = await fetch(`/api/problemsets/${ps.id}`, { method: "DELETE" });
+    const res = await mgmtFetch(`/api/problemsets/${ps.id}`, { method: "DELETE" });
     if (!res.ok) {
       setEditPsMsg({ text: t(locale, "problemsetError"), isError: true });
       return;
@@ -690,7 +782,7 @@ export default function App() {
         }
       }
       formData.append("replace", String(replaceTests));
-      const res = await fetch(`/api/problems/${selectedProblem.id}/tests`, {
+      const res = await mgmtFetch(`/api/problems/${selectedProblem.id}/tests`, {
         method: "POST",
         body: formData,
       });
@@ -716,7 +808,7 @@ export default function App() {
     const formData = new FormData();
     formData.append("title", editTitle);
     formData.append("statement", editStatement);
-    const res = await fetch(`/api/problems/${editingProblemId}`, {
+    const res = await mgmtFetch(`/api/problems/${editingProblemId}`, {
       method: "PUT",
       body: formData,
     });
@@ -811,7 +903,7 @@ export default function App() {
       formData.append("overwrite", String(bulkOverwrite));
       formData.append("preserve_submissions", String(bulkPreserveSubs));
 
-      const res = await fetch("/api/problems/bulk-import", {
+      const res = await mgmtFetch("/api/problems/bulk-import", {
         method: "POST",
         body: formData,
       });
@@ -853,7 +945,7 @@ export default function App() {
       formData.append("pdf_files", pdf);
     }
 
-    const res = await fetch("/api/problems", {
+    const res = await mgmtFetch("/api/problems", {
       method: "POST",
       body: formData,
     });
@@ -911,7 +1003,7 @@ export default function App() {
     try {
       const formData = new FormData();
       for (const f of files) formData.append("images", f);
-      const res = await fetch(`/api/problems/${selectedProblem.id}/images`, {
+      const res = await mgmtFetch(`/api/problems/${selectedProblem.id}/images`, {
         method: "POST",
         body: formData,
       });
@@ -939,7 +1031,7 @@ export default function App() {
     try {
       const formData = new FormData();
       for (const f of files) formData.append("pdf_files", f);
-      const res = await fetch(`/api/problems/${selectedProblem.id}/pdfs`, {
+      const res = await mgmtFetch(`/api/problems/${selectedProblem.id}/pdfs`, {
         method: "POST",
         body: formData,
       });
@@ -997,6 +1089,22 @@ export default function App() {
   // oxlint-disable react-hooks/exhaustive-deps
   useEffect(() => {
     const restoreSession = async () => {
+      // Kiểm tra lại token Management lưu trong localStorage với backend hiện tại.
+      if (managementToken) {
+        try {
+          const statusRes = await fetch("/api/management/status", {
+            headers: authHeaders(),
+          });
+          const statusData = statusRes.ok ? await statusRes.json() : null;
+          if (statusData?.unlocked) {
+            setManagementUnlocked(true);
+          } else {
+            handleManagementLock();
+          }
+        } catch {
+          handleManagementLock();
+        }
+      }
       const saved = readSessionCookie();
       const psets = await refreshAllData();
       try {
@@ -1657,9 +1765,49 @@ export default function App() {
             </section>
           </>
           )
+        ) : !managementUnlocked ? (
+          <section className="panel mgmt-lock-panel">
+            <div className="mgmt-lock-card">
+              <div className="mgmt-lock-icon" aria-hidden="true">🔒</div>
+              <h2>{t(locale, "mgmtLockedTitle")}</h2>
+              <p className="muted">{t(locale, "mgmtLockedDesc")}</p>
+              <form onSubmit={handleManagementUnlock}>
+                <label className="field-label" htmlFor="mgmt-password">
+                  {t(locale, "mgmtPasswordLabel")}
+                </label>
+                <input
+                  id="mgmt-password"
+                  type="password"
+                  autoComplete="current-password"
+                  placeholder={t(locale, "mgmtPasswordLabel")}
+                  value={mgmtPasswordInput}
+                  onChange={(e) => setMgmtPasswordInput(e.target.value)}
+                  required
+                />
+                {mgmtUnlockMsg && (
+                  <p className={mgmtUnlockMsg.isError ? "form-error" : "form-success"}>
+                    {mgmtUnlockMsg.text}
+                  </p>
+                )}
+                <button type="submit" disabled={mgmtUnlocking}>
+                  {mgmtUnlocking ? t(locale, "mgmtUnlocking") : t(locale, "mgmtUnlockBtn")}
+                </button>
+              </form>
+            </div>
+          </section>
         ) : (
           <>
             <div className="mgmt-subnav">
+              <button
+                type="button"
+                className="mgmt-subtab"
+                onClick={() => {
+                  handleManagementLock();
+                  setView("gym");
+                }}
+              >
+                🔒 {t(locale, "mgmtLockBtn")}
+              </button>
               <button
                 type="button"
                 className={`mgmt-subtab ${mgmtTab === "problemsets" ? "active" : ""}`}

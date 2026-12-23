@@ -18,6 +18,10 @@ services:
       RUNNER_MEMORY: ${RUNNER_MEMORY:-256m}
       RUNNER_CPUS: ${RUNNER_CPUS:-1}
       RUNNER_PIDS: ${RUNNER_PIDS:-64}
+      # Giới hạn queue chấm: 1 (an toàn cho CPU yếu) hoặc 2
+      JUDGE_MAX_CONCURRENT: ${JUDGE_MAX_CONCURRENT:-1}
+      # Mật khẩu Management (để trống => tự tạo ở oj_data/management_password.txt)
+      MANAGEMENT_PASSWORD: ${MANAGEMENT_PASSWORD:-}
     volumes:
       # Giữ toàn bộ bài tập, bộ test, ảnh/PDF, submissions & problemsets bền vững
       - ./local-oj/oj_data:/app/local-oj/oj_data

@@ -195,39 +195,82 @@ button:disabled { opacity: 0.6; cursor: not-allowed; }
 .toolbar select, .toolbar input, .toolbar button { width: auto; margin-bottom: 0; }
 .toolbar button { margin-left: auto; padding: 9px 18px; }
 
-/* Code editor with syntax highlight overlay */
+/* Code editor with syntax highlight overlay + line numbers */
 .code-editor-shell {
   position: relative;
-  height: 380px;
+  display: flex;
+  height: 420px;
   border: 1px solid var(--border);
   border-radius: 8px;
   overflow: hidden;
   background: var(--code-bg);
+  font-family: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 14px;
+  line-height: 22px;
+}
+.code-editor-gutter {
+  flex: 0 0 48px;
+  overflow: hidden;
+  padding: 12px 8px 12px 0;
+  text-align: right;
+  color: color-mix(in srgb, var(--muted) 70%, transparent);
+  background: var(--panel-2);
+  border-right: 1px solid var(--border);
+  user-select: none;
+  font-size: 13px;
+  line-height: 22px;
+  font-variant-numeric: tabular-nums;
+}
+.code-editor-gutter pre {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  color: inherit;
+  overflow: visible;
+}
+.code-editor-layers {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
 }
 .code-highlight, .code-input {
+  position: absolute;
+  inset: 0;
   margin: 0;
-  padding: 14px;
+  padding: 12px 14px;
   border: 0;
   width: 100%;
   height: 100%;
-  font-family: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Consolas, monospace;
-  font-size: 14px;
-  line-height: 1.6;
+  font-family: inherit;
+  font-size: inherit;
+  line-height: inherit;
   tab-size: 4;
   overflow: auto;
   white-space: pre;
+  word-wrap: normal;
+  box-sizing: border-box;
 }
 .code-highlight {
-  position: absolute;
-  inset: 0;
   pointer-events: none;
   color: var(--code-text);
   background: transparent;
 }
-.code-highlight code { font-family: inherit; }
-.code-input {
+.code-highlight code {
+  font-family: inherit;
+  font-size: inherit;
+  line-height: inherit;
+}
+.code-editor-placeholder {
   position: absolute;
-  inset: 0;
+  top: 12px;
+  left: 14px;
+  color: #8a94a3;
+  pointer-events: none;
+}
+.code-input {
   resize: none;
   background: transparent;
   color: transparent;
@@ -235,6 +278,7 @@ button:disabled { opacity: 0.6; cursor: not-allowed; }
   outline: none;
 }
 .code-input::selection { background: rgba(96, 165, 250, 0.28); }
+.code-input:focus { outline: none; border-color: transparent; }
 
 /* Prism token colors (Prettier-like palette) */
 .token.comment,
@@ -1114,6 +1158,26 @@ hr { border: 0; border-top: 1px solid var(--border); margin: 16px 0; }
   border-color: var(--accent);
   color: var(--accent);
 }
+
+/* Management password lock */
+.mgmt-lock-panel {
+  grid-column: 1 / -1;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  min-height: 360px;
+}
+.mgmt-lock-card {
+  width: 100%;
+  max-width: 420px;
+  text-align: center;
+}
+.mgmt-lock-icon { font-size: 38px; margin-bottom: 8px; }
+.mgmt-lock-card h2 { margin-bottom: 8px; }
+.mgmt-lock-card form { text-align: left; margin-top: 18px; }
+.mgmt-lock-card .field-label { text-align: left; }
+.form-error { color: var(--danger-text); font-size: 13px; margin: 6px 0 10px; }
+.form-success { color: #22a06a; font-size: 13px; margin: 6px 0 10px; }
 
 /* Management sub-tabs */
 .mgmt-subnav {

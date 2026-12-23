@@ -1,3 +1,5 @@
+import asyncio
+import glob
 import hashlib
 import hmac
 import json
@@ -7,13 +9,14 @@ import secrets
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import zipfile
 from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
 
-from fastapi import FastAPI, File, Form, Header, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
@@ -54,6 +57,124 @@ RUNNER_IMAGE = os.getenv("RUNNER_IMAGE", "local-oj-runner:latest").strip()
 RUNNER_MEMORY = os.getenv("RUNNER_MEMORY", "256m").strip()
 RUNNER_CPUS = os.getenv("RUNNER_CPUS", "1").strip()
 RUNNER_PIDS = os.getenv("RUNNER_PIDS", "64").strip()
+
+# Trên macOS, /usr/bin/g++ thực chất là Apple Clang và KHÔNG có <bits/stdc++.h>.
+# Ưu tiên GNU GCC từ Homebrew (có sẵn bits/stdc++.h), nếu không có thì dùng
+# header tương thích tại local-oj/compat/bits/stdc++.h với Apple Clang.
+CPP_COMPAT_DIR = BASE_DIR / "compat"
+
+
+def _compiler_supports_bits_stdcpp(compiler: str) -> bool:
+    try:
+        proc = subprocess.run(
+            [compiler, "-std=c++17", "-x", "c++", "-fsyntax-only", "-"],
+            input="#include <bits/stdc++.h>\nint main() { return 0; }\n",
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _detect_cpp_compiler() -> List[str]:
+    override = os.getenv("CPP_COMPILER", "").strip()
+    if override:
+        # Khi host chỉ định rõ compiler, tôn trọng lựa chọn đó (thêm shim nếu compiler không có bits/stdc++.h).
+        return [override] if _compiler_supports_bits_stdcpp(override) else [override, "-I", str(CPP_COMPAT_DIR)]
+    candidates: List[str] = []
+    homebrew_gcc: List[str] = []
+    for pattern in ("/opt/homebrew/bin/g++-*", "/usr/local/bin/g++-*", "/opt/local/bin/g++-*"):
+        for path in glob.glob(pattern):
+            version = [int(x) for x in re.findall(r"\d+", Path(path).name)]
+            homebrew_gcc.append((version, path))
+    candidates.extend(path for _, path in sorted(homebrew_gcc, reverse=True))
+    candidates.extend(["g++", "clang++", "c++"])
+
+    seen = set()
+    for compiler in candidates:
+        if not compiler or compiler in seen:
+            continue
+        seen.add(compiler)
+        if _compiler_supports_bits_stdcpp(compiler):
+            return [compiler]
+
+    fallback = shutil.which("g++") or shutil.which("clang++") or "g++"
+    return [fallback, "-I", str(CPP_COMPAT_DIR)]
+
+
+CPP_COMPILER_CMD = _detect_cpp_compiler()
+C_COMPILER_CMD = [os.getenv("C_COMPILER", "").strip() or shutil.which("gcc") or "gcc"]
+print(f"[Local OJ] C++ compiler: {' '.join(CPP_COMPILER_CMD)}", flush=True)
+
+# Giới hạn số lần chấm chạy song song để tránh quá tải CPU (đặc biệt khi 40-60 HS nộp cùng lúc).
+# Mặc định 1 (an toàn cho máy yếu). Tăng lên 2 nếu máy đủ khỏe.
+JUDGE_MAX_CONCURRENT = max(1, int(os.getenv("JUDGE_MAX_CONCURRENT", "1") or "1"))
+_JUDGE_SEMAPHORE: asyncio.Semaphore | None = None
+_JUDGE_SEMAPHORE_LOCK = threading.Lock()
+
+
+def _get_judge_semaphore() -> asyncio.Semaphore:
+    # Tạo semaphore gắn với event loop hiện tại (tránh lỗi "attached to a different loop").
+    global _JUDGE_SEMAPHORE
+    with _JUDGE_SEMAPHORE_LOCK:
+        if _JUDGE_SEMAPHORE is None:
+            _JUDGE_SEMAPHORE = asyncio.Semaphore(JUDGE_MAX_CONCURRENT)
+        return _JUDGE_SEMAPHORE
+
+# Bảo vệ thao tác quản lý (tạo/sửa/xoá problem/problemset, upload tests/assets, bulk import).
+# Mật khẩu được lưu NGOÀI repo (~/.local-oj/management_password, hoặc LOCAL_OJ_CONFIG_DIR)
+# nên push GitHub / clone lại trên cùng máy vẫn dùng lại được, không cần copy tay.
+# Ưu tiên: MANAGEMENT_PASSWORD (env/.env) > file host > oj_data/management_password.txt (cũ) > tự sinh.
+HOST_CONFIG_DIR = Path(
+    os.getenv("LOCAL_OJ_CONFIG_DIR", "").strip()
+    or os.getenv("XDG_CONFIG_HOME", "").strip()
+    or (Path.home() / ".local-oj")
+).expanduser()
+HOST_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+try:
+    os.chmod(HOST_CONFIG_DIR, 0o700)
+except OSError:
+    pass
+MANAGEMENT_PASSWORD_FILE = HOST_CONFIG_DIR / "management_password"
+LEGACY_MANAGEMENT_PASSWORD_FILE = DATA_DIR / "management_password.txt"
+
+
+def _write_management_password(password: str) -> None:
+    MANAGEMENT_PASSWORD_FILE.write_text(password, encoding="utf-8")
+    try:
+        os.chmod(MANAGEMENT_PASSWORD_FILE, 0o600)
+    except OSError:
+        pass
+
+
+def _load_management_password() -> str:
+    env_pw = os.getenv("MANAGEMENT_PASSWORD", "").strip()
+    if env_pw:
+        return env_pw
+    if MANAGEMENT_PASSWORD_FILE.exists():
+        saved = MANAGEMENT_PASSWORD_FILE.read_text(encoding="utf-8").strip()
+        if saved:
+            return saved
+    # Migration từ bản trước: giữ nguyên mật khẩu đang dùng trong oj_data
+    if LEGACY_MANAGEMENT_PASSWORD_FILE.exists():
+        legacy = LEGACY_MANAGEMENT_PASSWORD_FILE.read_text(encoding="utf-8").strip()
+        if legacy:
+            _write_management_password(legacy)
+            print(f"[Local OJ] Đã chuyển mật khẩu Management sang {MANAGEMENT_PASSWORD_FILE}", flush=True)
+            return legacy
+    generated = secrets.token_urlsafe(9)
+    _write_management_password(generated)
+    print(f"[Local OJ] Management password (host only): {generated}", flush=True)
+    print(f"[Local OJ] Saved at: {MANAGEMENT_PASSWORD_FILE} (tự dùng lại cho mọi clone trên máy này)", flush=True)
+    print("[Local OJ] Đổi mật khẩu: MANAGEMENT_PASSWORD=... ./run.sh (hoặc xoá file trên rồi restart)", flush=True)
+    return generated
+
+
+MANAGEMENT_PASSWORD = _load_management_password()
+MANAGEMENT_TOKENS: dict[str, int] = {}
+MANAGEMENT_TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000  # 7 ngày
 
 
 def _is_hidden_or_macosx(rel_parts: tuple[str, ...]) -> bool:
@@ -308,6 +429,33 @@ def verify_password(password: str, stored_hash: str, stored_salt: str) -> bool:
     return hmac.compare_digest(candidate, stored_hash)
 
 
+def _cleanup_management_tokens() -> None:
+    now = int(time.time() * 1000)
+    expired = [tok for tok, ts in MANAGEMENT_TOKENS.items() if now - ts > MANAGEMENT_TOKEN_TTL_MS]
+    for tok in expired:
+        MANAGEMENT_TOKENS.pop(tok, None)
+
+
+def verify_management_password(password: str) -> bool:
+    return hmac.compare_digest(password, MANAGEMENT_PASSWORD)
+
+
+def issue_management_token() -> str:
+    _cleanup_management_tokens()
+    token = secrets.token_urlsafe(24)
+    MANAGEMENT_TOKENS[token] = int(time.time() * 1000)
+    return token
+
+
+def require_management(x_management_token: Optional[str] = Header(default=None)) -> None:
+    _cleanup_management_tokens()
+    token = (x_management_token or "").strip()
+    if not token or token not in MANAGEMENT_TOKENS:
+        raise HTTPException(status_code=401, detail="Cần đăng nhập Management để thực hiện thao tác này.")
+    # Chạm để gia hạn phiên hoạt động
+    MANAGEMENT_TOKENS[token] = int(time.time() * 1000)
+
+
 def normalize_tags(tags: Optional[List[str] | str]) -> list[str]:
     if tags is None:
         return []
@@ -503,6 +651,10 @@ class ProblemsetUpdate(BaseModel):
 
 
 class ProblemsetUnlock(BaseModel):
+    password: str
+
+
+class ManagementUnlock(BaseModel):
     password: str
 
 
@@ -733,7 +885,7 @@ async def list_problemsets():
 
 
 @app.get("/api/problemsets/manage")
-async def list_problemsets_manage():
+async def list_problemsets_manage(_: None = Depends(require_management)):
     items = load_problemsets()
     valid = existing_problem_ids()
     return [serialize_problemset(ps, valid, include_problem_ids=True) for ps in items]
@@ -753,8 +905,22 @@ async def list_unassigned_problems():
     return problems
 
 
+@app.post("/api/management/unlock")
+async def unlock_management(payload: ManagementUnlock):
+    if not verify_management_password(payload.password):
+        raise HTTPException(status_code=403, detail="Mật khẩu quản lý không đúng.")
+    return {"ok": True, "token": issue_management_token()}
+
+
+@app.get("/api/management/status")
+async def management_status(x_management_token: Optional[str] = Header(default=None)):
+    _cleanup_management_tokens()
+    token = (x_management_token or "").strip()
+    return {"unlocked": bool(token and token in MANAGEMENT_TOKENS)}
+
+
 @app.post("/api/problemsets")
-async def create_problemset(payload: ProblemsetCreate):
+async def create_problemset(payload: ProblemsetCreate, _: None = Depends(require_management)):
     title = payload.title.strip()
     if not title:
         raise HTTPException(status_code=400, detail="Title không được để trống.")
@@ -846,7 +1012,7 @@ async def unlock_problemset(ps_id: str, payload: ProblemsetUnlock):
 
 
 @app.put("/api/problemsets/{ps_id}")
-async def update_problemset(ps_id: str, payload: ProblemsetUpdate):
+async def update_problemset(ps_id: str, payload: ProblemsetUpdate, _: None = Depends(require_management)):
     items = load_problemsets()
     idx = next((i for i, item in enumerate(items) if item["id"] == ps_id), None)
     if idx is None:
@@ -891,7 +1057,7 @@ async def update_problemset(ps_id: str, payload: ProblemsetUpdate):
 
 
 @app.delete("/api/problemsets/{ps_id}")
-async def delete_problemset(ps_id: str):
+async def delete_problemset(ps_id: str, _: None = Depends(require_management)):
     items = load_problemsets()
     remaining = [item for item in items if item["id"] != ps_id]
     if len(remaining) == len(items):
@@ -912,6 +1078,7 @@ async def list_problems():
 
 @app.post("/api/problems")
 async def create_problem(
+    _: None = Depends(require_management),
     problem_id: str = Form(...),
     title: str = Form(...),
     statement: str = Form(""),
@@ -1045,6 +1212,7 @@ async def create_problem(
 
 @app.post("/api/problems/bulk-import")
 async def bulk_import_problems(
+    _: None = Depends(require_management),
     bundle_zip: UploadFile = File(...),
     problemset_id: str = Form(""),
     create_problemset_title: str = Form(""),
@@ -1319,6 +1487,7 @@ async def get_problem(problem_id: str):
 @app.post("/api/problems/{problem_id}/tests")
 async def upload_problem_tests(
     problem_id: str,
+    _: None = Depends(require_management),
     zip_file: Optional[UploadFile] = File(None),
     test_files: List[UploadFile] = File(default=[]),
     replace: bool = Form(False),
@@ -1383,6 +1552,7 @@ async def upload_problem_tests(
 @app.put("/api/problems/{problem_id}")
 async def update_problem(
     problem_id: str,
+    _: None = Depends(require_management),
     title: str = Form(...),
     statement: str = Form(""),
 ):
@@ -1414,7 +1584,7 @@ async def get_problem_asset(problem_id: str, filename: str):
 
 
 @app.post("/api/problems/{problem_id}/images")
-async def upload_problem_images(problem_id: str, images: List[UploadFile] = File(...)):
+async def upload_problem_images(problem_id: str, _: None = Depends(require_management), images: List[UploadFile] = File(...)):
     p_dir = DATA_DIR / problem_id
     if not p_dir.exists():
         raise HTTPException(status_code=404, detail="Không tìm thấy bài tập.")
@@ -1450,7 +1620,7 @@ async def upload_problem_images(problem_id: str, images: List[UploadFile] = File
 
 
 @app.post("/api/problems/{problem_id}/pdfs")
-async def upload_problem_pdfs(problem_id: str, pdf_files: List[UploadFile] = File(...)):
+async def upload_problem_pdfs(problem_id: str, _: None = Depends(require_management), pdf_files: List[UploadFile] = File(...)):
     p_dir = DATA_DIR / problem_id
     if not p_dir.exists():
         raise HTTPException(status_code=404, detail="Không tìm thấy bài tập.")
@@ -1484,8 +1654,8 @@ async def upload_problem_pdfs(problem_id: str, pdf_files: List[UploadFile] = Fil
     return {"problem_id": problem_id, "uploaded": saved, "pdfs": list_problem_pdfs(problem_id, p_dir)}
 
 
-@app.post("/api/submit")
-async def submit_code(sub: Submission):
+def _run_submission(sub: Submission) -> dict:
+    """Chạy biên dịch/chấm bài trong worker thread (được gọi qua to_thread)."""
     p_dir = DATA_DIR / sub.problem_id
     tests_dir = p_dir / "tests"
     if not tests_dir.exists():
@@ -1510,12 +1680,12 @@ async def submit_code(sub: Submission):
         if sub.language == "cpp":
             src_path = tmp / "main.cpp"
             src_path.write_text(sub.code, encoding="utf-8")
-            compile_cmd = ["g++", "-O2", "-std=c++17", "-Wall", str(src_path), "-o", str(exe_path)]
+            compile_cmd = [*CPP_COMPILER_CMD, "-O2", "-std=c++17", "-Wall", str(src_path), "-o", str(exe_path)]
             run_cmd = [str(exe_path)]
         elif sub.language == "c":
             src_path = tmp / "main.c"
             src_path.write_text(sub.code, encoding="utf-8")
-            compile_cmd = ["gcc", "-O2", "-std=c17", "-Wall", str(src_path), "-o", str(exe_path)]
+            compile_cmd = [*C_COMPILER_CMD, "-O2", "-std=c17", "-Wall", str(src_path), "-o", str(exe_path)]
             run_cmd = [str(exe_path)]
         elif sub.language == "python":
             src_path = tmp / "main.py"
@@ -1599,6 +1769,22 @@ async def submit_code(sub: Submission):
         saved = save_submission(sub.problem_id, sub, result)
         result["submission_id"] = saved["id"]
         return result
+
+
+@app.post("/api/submit")
+async def submit_code(sub: Submission):
+    # Queue có giới hạn: chỉ cho JUDGE_MAX_CONCURRENT submission chạy cùng lúc.
+    # Các request dư sẽ xếp hàng (await semaphore) thay vì chạy đồng loạt và làm treo máy.
+    sem = _get_judge_semaphore()
+    try:
+        await asyncio.wait_for(sem.acquire(), timeout=300)
+    except asyncio.TimeoutError:
+        raise HTTPException(status_code=503, detail="Hệ thống chấm đang bận, vui lòng thử lại sau.")
+    try:
+        return await asyncio.to_thread(_run_submission, sub)
+    finally:
+        sem.release()
+
 
 @app.get("/api/problems/{problem_id}/submissions")
 async def list_submissions(problem_id: str, problemset_id: str = ""):
