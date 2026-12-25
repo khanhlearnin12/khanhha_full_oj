@@ -1,0 +1,15 @@
+name: Auto Deploy Local OJ
+
+on:
+  push:
+    branches: [ "main" ]
+
+jobs:
+  deploy:
+    runs-on: self-hosted
+    steps:
+      - name: Pull code & Restart service
+        run: |
+          cd /home/khanhserver/khanhha_full_oj
+          git pull origin main
+          sudo systemctl restart local-oj
