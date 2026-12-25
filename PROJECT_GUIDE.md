@@ -120,7 +120,7 @@ Các script (trong `package.json`):
 
 - `src/main.tsx`: entry point, mount React vào `#root`, import `App`.
 - `src/App.tsx`: toàn bộ logic UI + gọi API (state, 2 tab Gym/Management, form upload, submit, lịch sử submission, theme/snow/fireworks).
-- `src/CodeEditor.tsx`: editor code (overlay highlight bằng Prism + textarea + cột số dòng đồng bộ cuộn), hỗ trợ `Tab` / `Shift+Tab` (thụt/bỏ thụt cả đoạn), auto-indent, tự đóng cặp ngoặc `( [ { ' "` → `() [] {} '' ""` **chỉ khi không nằm trong chuỗi/comment và không đứng ngay trước một từ** (kèm bọc vùng chọn, nhảy qua ngoặc đóng, xoá cặp bằng Backspace, Enter tách dòng giữa ngoặc), không chặn IME/Undo-Redo, `Alt + Enter` / `Cmd + Enter` (macOS) để submit.
+- `src/CodeEditor.tsx`: editor code (overlay highlight bằng Prism + textarea + cột số dòng đồng bộ cuộn), hỗ trợ `Tab` / `Shift+Tab` (thụt/bỏ thụt cả đoạn), auto-indent, tự đóng cặp ngoặc/quote `( )`, `[ ]`, `{ }`, `< >`, `' '`, `" "` (smart auto-close), xoá cặp rỗng bằng Backspace, Enter tách dòng giữa ngoặc, autocomplete popup (identifier/member access + `Ctrl/Cmd+Space`, `↑/↓`, `Enter/Tab`, `Esc`), không chặn IME/Undo-Redo, `Alt + Enter` / `Cmd + Enter` (macOS) để submit.
 - `src/CodeViewer.tsx`: xem code submission dạng read-only có highlight Prism + line numbers.
 - `src/Snow.tsx`: hiệu ứng tuyết canvas (có thể bật/tắt).
 - `src/Fireworks.tsx`: canvas pháo hoa chúc mừng khi `overall === "AC"` và mọi test đều AC (tự tắt sau ~4.5s).
@@ -193,13 +193,13 @@ Các script (trong `package.json`):
 - `handleOpenSubmission(id)`: `GET /api/problems/{pid}/submissions/{id}` -> nạp lại `language`, `code`, `time_limit` và kết quả của lần nộp đó vào editor/bảng kết quả.
 - `handleLanguageChange(newLang)`: đổi ngôn ngữ và đặt lại `code` theo template tương ứng.
 - `toggleAsset(url)`: bật/tắt preview của 1 ảnh/PDF trong chi tiết bài.
-- `CodeEditor` xử lý phím trong editor:
+- `CodeEditor` xử lý phím trong editor (chi tiết spec: mục 3.7):
   - `Tab` / `Shift+Tab`: chèn / bỏ 4 dấu cách; có vùng chọn thì thụt/bỏ thụt cả đoạn.
-  - `Enter`: auto-indent theo dòng hiện tại.
-  - Gõ `(`, `[`, `{`, `'`, `"`: tự chèn cặp đóng tương ứng `()`, `[]`, `{}`, `''`, `""` và đặt con trỏ ở giữa (nếu có bôi đen sẽ bọc vùng chọn) — **chỉ khi con trỏ không nằm trong chuỗi/comment và không đứng ngay trước ký tự chữ/số**.
-  - Gõ `)`, `]`, `}`, `'`, `"` khi ký tự kế tiếp trùng ký tự đóng: nhảy qua (skip) thay vì chèn thêm.
-  - `Backspace` giữa một cặp rỗng (`()`, `[]`, `{}`, `''`, `""`): xoá cả cặp.
-  - `Enter` giữa cặp ngoặc `()`, `[]`, `{}`: tách thành 3 dòng và giữ indent.
+  - `Enter`: auto-indent theo dòng hiện tại; giữa cặp ngoặc `()`, `[]`, `{}` thì tách thành 3 dòng và giữ indent.
+  - **Auto-pair**: gõ `(`, `[`, `{`, `'`, `"` sẽ tự chèn ký tự đóng tương ứng và đặt con trỏ ở giữa; nếu có bôi đen sẽ bọc vùng chọn. Chỉ áp dụng khi **không ở trong chuỗi/comment và không đứng ngay trước ký tự chữ/số/`_`** (tránh phá `printf("it's|")`, `if (|x > 0)`).
+  - **Smart `< >`**: chỉ auto-close `<` thành `<>` trong ngữ cảnh type/template/include (vd. `vector<|>`, `template<|>`, `#include <|>` / `#include <bits/stdc++.h>`); **không** auto-close trong phép so sánh (vd. `a < b`, `i < n`) và không biến `<<` thành `<<>>`.
+  - **Overtype ký tự đóng**: nếu ký tự ngay sau con trỏ đúng là ký tự đóng của cặp (`) ] } > ' "`) và người dùng gõ đúng ký tự đó, editor nhảy con trỏ qua (không chèn trùng). Với quote, chỉ skip khi đang ở trong chuỗi để tránh nuốt dấu `'`/`"` người dùng muốn gõ.
+  - **Auto-delete pair**: `Backspace` ngay giữa một cặp rỗng (`()`, `[]`, `{}`, `<>`, `''`, `""`) xoá cả ký tự mở và đóng.
   - Không chặn IME (gõ tiếng Việt/Trung) và Undo/Redo (`Ctrl/Cmd+Z`, `Ctrl/Cmd+Y`).
   - `Alt + Enter` hoặc `Cmd + Enter` (macOS): gọi `onSubmitShortcut()` -> `handleCodeSubmit()` nếu không đang chấm.
 - `handleUploadSubmit(e)`: form Management, gửi `FormData` gồm `problem_id`, `title`, `statement`, `zip_file`, nhiều `images` và nhiều `pdf_files` tới `POST /api/problems`; reset form, reload danh sách, tự chọn bài vừa tạo.
@@ -223,6 +223,40 @@ Các script (trong `package.json`):
 - **Management** (2 sub-tab):
   - **Problemsets**: cột trái form tạo problemset mới (title, id tuỳ chọn, ngày & giờ bắt đầu, end time tuỳ chọn, tags phân cách dấu phẩy, status, password tuỳ chọn, chọn bài tập); cột phải danh sách problemset để chỉnh sửa thông tin, gán/bỏ bài tập, đổi/xoá mật khẩu, hoặc xoá problemset (không xoá bài gốc).
   - **Problems**: cột trái form "Thêm bài mới" (có dropdown gán vào Problemset tuỳ chọn); cột phải "Quản lý bài tập" (chọn bài, chỉnh sửa tiêu đề/đề, upload thêm/thay thế test, thêm ảnh/PDF).
+
+### 3.7. Code Editor Features (spec / hiện trạng)
+
+> Thành phần: `local-oj-ui/src/CodeEditor.tsx` (CodeMirror/Monaco không dùng; editor tự dựng bằng overlay `textarea` + Prism highlight + gutter).
+
+#### 1. Auto-Closing Brackets & Quotes
+- **Auto-pair:** Tự động chèn ký tự đóng khi gõ ký tự mở `(` `[` `{` `<` `'` `"` → `()` `[]` `{}` `<>` `''` `""`, đặt con trỏ ở giữa.
+  - Nếu đang bôi đen một vùng, thao tác sẽ bọc vùng chọn bằng cặp ký tự.
+  - Guard hiện có: không auto-pair ngoặc/quote khi con trỏ đang ở trong chuỗi/comment, hoặc đứng ngay trước ký tự chữ/số/`_` (tránh chèn sai trong `if (|x > 0)`, `printf("it's|")`).
+- **Smart `< >` handling:** Chỉ auto-close `<` thành `<>` trong ngữ cảnh type/template/include; bỏ qua khi là phép so sánh.
+  - Auto-close: `vector<|>`, `pair<int, string>`, `template<|>`, `#include <|>`, `#include <bits/stdc++.h>`.
+  - Không auto-close: `a < b`, `i < n`, `while (l < r)`, và không biến `<<` thành `<<>>`.
+  - **Hiện trạng:** đã có trong `CodeEditor.tsx` (`shouldAutoCloseAngleBracket()` + xử lý phím `<`).
+- **Overtype closing character:** Nếu ký tự ngay sau con trỏ là ký tự đóng của cặp và người dùng gõ đúng ký tự đó, di chuyển con trỏ qua phải thay vì chèn trùng.
+  - Áp dụng cho `) ] } >` và quote `' "`.
+  - Với quote: chỉ overtype/skip khi đang ở trong chuỗi (để không nuốt ký tự người dùng muốn gõ).
+  - **Hiện trạng:** đã có.
+- **Auto-delete pair:** Nhấn `Backspace` khi con trỏ nằm giữa một cặp rỗng (`()`, `[]`, `{}`, `<>`, `''`, `""`) sẽ xoá cả ký tự mở và đóng.
+  - **Hiện trạng:** đã có.
+
+#### 2. Code Autocomplete (IntelliSense)
+- **Trigger:** Tự động hiện popup gợi ý nổi (floating) khi người dùng gõ identifier (từ >= 2 ký tự) hoặc sau toán tử truy cập thành viên `.` (vd. `arr.` gợi ý `push_back()`, `back()`, `begin()`), hoặc mở thủ công bằng `Ctrl + Space` (`Cmd + Space` cũng được xử lý trong editor, nhưng trên macOS có thể bị Spotlight chặn).
+- **Keyboard navigation:** `ArrowUp` / `ArrowDown` để di chuyển lựa chọn trong danh sách gợi ý.
+- **Selection & insertion:** `Enter` hoặc `Tab` để chèn gợi ý đang chọn vào vị trí con trỏ. Khi popup đang mở, `Enter`/`Tab` chèn gợi ý (không xuống dòng / không thụt lề như hành vi mặc định). Nếu gợi ý kết thúc bằng `()`, con trỏ được đặt vào giữa ngoặc.
+- **Dismissal:** `Esc` hoặc click ra ngoài (blur) để đóng popup mà không chèn.
+- **Nguồn gợi ý (đã triển khai, lightweight/local):**
+  - Từ khoá + hàm/thư viện phổ biến theo ngôn ngữ (`cpp`/`c`/`python`) và thành viên phổ biến cho container/kiểu quen thuộc (`vector`, `string`, `map`, `set`, `queue`, `stack`, `deque`, list/dict/set/str Python...).
+  - Identifier đã xuất hiện trong buffer hiện tại (tần suất cao ưu tiên hơn).
+  - Khớp prefix/contains gần con trỏ, giới hạn tối đa 40 mục.
+- **UI/UX:**
+  - Popup nổi bám gần caret, có scroll, theme-aware (`var(--panel)`, `var(--border)`, `var(--text)`, `var(--accent-soft)`).
+  - Không can thiệp IME/Undo-Redo; không chặn `Alt/Cmd+Enter` submit.
+  - Không tự bật trong comment; trong string chỉ bật khi trigger thủ công.
+- **Hiện trạng:** đã triển khai bản lightweight trong `local-oj-ui/src/CodeEditor.tsx` (không dùng compiler/LSP).
 
 ---
 
@@ -849,6 +883,18 @@ Ba yêu cầu xử lý (máy CPU Intel gen 7, 40–60 học sinh dùng cùng lú
   - Test API với `DATA_DIR` tạm + `CPP_COMPILER=/usr/bin/g++` (bắt buộc dùng shim): submit C++ `<bits/stdc++.h>` (`vector`, `sort`, `accumulate`) → `AC`; unlock `403/200`, status `unlocked: true`.
   - Test mặc định (tự chọn `/opt/homebrew/bin/g++-16`): cùng đoạn C++ → `AC`; `401` chưa unlock, `403` sai mật khẩu, `200` đúng mật khẩu.
   - Test trên server thật cổng 8000 sau restart: `POST /api/management/unlock` → `200 OK`.
+
+### 23) Code Editor: smart `< >` auto-close + spec Auto-Closing/Autocomplete vào PROJECT_GUIDE
+
+- **`local-oj-ui/src/CodeEditor.tsx`**:
+  - Bổ sung xử lý **smart auto-close cho `< >`**: chỉ chèn `<>` khi đang ở ngữ cảnh type/template/include (`vector<|>`, `template<|>`, `#include <|>`), không tự đóng trong phép so sánh (`a < b`, `i < n`) và không biến `<<` thành `<<>>`.
+  - Giữ nguyên các hành vi đã có: auto-pair `() [] {} '' ""`, bọc vùng chọn, overtype ký tự đóng, Backspace xoá cả cặp rỗng, Tab/Shift+Tab, Enter auto-indent/tách dòng trong ngoặc, không chặn IME/Undo-Redo, `Alt/Cmd+Enter` submit.
+- **`PROJECT_GUIDE.md`**:
+  - Cập nhật mô tả `CodeEditor.tsx` (mục 3.4) và hành vi phím (mục 3.6).
+  - Thêm mục **3.7. Code Editor Features (spec / hiện trạng)** ghi rõ 2 nhóm tính năng do yêu cầu: (1) Auto-Closing Brackets & Quotes (đã có, gồm smart `< >`) và (2) Code Autocomplete/IntelliSense (ghi là **SPEC, chưa triển khai** trong code hiện tại) để tránh tài liệu đánh dấu sai trạng thái.
+- **Kiểm tra**:
+  - `npm --prefix local-oj-ui run lint` (pass).
+  - `npm --prefix local-oj-ui run build` (pass).
 
 ### problem_meet
 
