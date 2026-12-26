@@ -6,6 +6,7 @@ import CodeViewer from "./CodeViewer";
 import Fireworks from "./Fireworks";
 import Snow from "./Snow";
 import type {
+  AuthUser,
   BulkImportResponse,
   Language,
   ProblemDetail,
@@ -153,6 +154,60 @@ export default function App() {
   const [view, setView] = useState<ViewMode>("gym");
   const [mgmtTab, setMgmtTab] = useState<MgmtTab>("problemsets");
   const [showFireworks, setShowFireworks] = useState<boolean>(false);
+
+  // Google OAuth session state
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+  const [authLoading, setAuthLoading] = useState<boolean>(true);
+  const [authError, setAuthError] = useState<string | null>(() =>
+    new URLSearchParams(window.location.search).get("auth_error") ? t(locale, "authError") : null,
+  );
+  const [signingIn, setSigningIn] = useState<boolean>(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    const params = new URLSearchParams(window.location.search);
+    if (params.has("auth_error")) {
+      params.delete("auth_error");
+      const clean = params.toString();
+      window.history.replaceState({}, "", `${window.location.pathname}${clean ? `?${clean}` : ""}`);
+    }
+    const loadSession = async () => {
+      try {
+        const res = await fetch("/api/auth/me", { credentials: "include" });
+        if (cancelled) return;
+        if (res.ok) {
+          const data = await res.json();
+          setAuthUser(data.user || null);
+        } else if (res.status === 401) {
+          setAuthUser(null);
+        } else {
+          setAuthError(t(locale, "authError"));
+        }
+      } catch {
+        if (!cancelled) setAuthError(t(locale, "authError"));
+      } finally {
+        if (!cancelled) setAuthLoading(false);
+      }
+    };
+    void loadSession();
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const handleGoogleSignIn = () => {
+    setSigningIn(true);
+    setAuthError(null);
+    window.location.assign("/api/auth/google/login");
+  };
+
+  const handleLogout = async () => {
+    setAuthError(null);
+    try {
+      await fetch("/api/auth/logout", { method: "POST", credentials: "include" });
+    } finally {
+      setAuthUser(null);
+    }
+  };
 
   // 0. State quản lý Problemsets (Lobby trước khi vào Problems)
   const MGMT_TOKEN_KEY = "local-oj-management-token";
@@ -417,7 +472,11 @@ export default function App() {
 
   const fetchSubmissions = async (problemId: string, problemsetId?: string) => {
     const query = problemsetId ? `?problemset_id=${encodeURIComponent(problemsetId)}` : "";
-    const res = await fetch(`/api/problems/${problemId}/submissions${query}`);
+    const res = await fetch(`/api/problems/${problemId}/submissions${query}`, { credentials: "include" });
+    if (res.status === 401) {
+      setAuthUser(null);
+      setAuthError(t(locale, "authRequired"));
+    }
     if (res.ok) {
       const data: SubmissionListResponse = await res.json();
       setSubmissions(data.submissions || []);
@@ -829,7 +888,12 @@ export default function App() {
     const cached = submissionCodeCache[submissionId];
     if (cached) return cached;
     const query = activeProblemset ? `?problemset_id=${encodeURIComponent(activeProblemset.id)}` : "";
-    const res = await fetch(`/api/problems/${selectedProblem.id}/submissions/${submissionId}${query}`);
+    const res = await fetch(`/api/problems/${selectedProblem.id}/submissions/${submissionId}${query}`, { credentials: "include" });
+    if (res.status === 401) {
+      setAuthUser(null);
+      setAuthError(t(locale, "authRequired"));
+      return null;
+    }
     if (!res.ok) return null;
     const data: SubmissionDetail = await res.json();
     setSubmissionCodeCache((prev) => ({ ...prev, [submissionId]: data }));
@@ -1071,6 +1135,12 @@ export default function App() {
           time_limit: timeLimit,
         }),
       });
+      if (res.status === 401) {
+        setAuthUser(null);
+        setAuthError(t(locale, "authRequired"));
+        setResult(null);
+        return;
+      }
       const data: SubmissionResponse = await res.json();
       setResult(data);
       if (selectedProblem) {
@@ -1180,6 +1250,50 @@ export default function App() {
         </div>
         <div className="topbar-right">
           <span>C++17 · C17 · Python 3</span>
+          <a
+            href="https://discord.gg/jQzGtQpta"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="discord-link"
+            title={t(locale, "joinDiscord")}
+          >
+            💬 {t(locale, "joinDiscord")}
+          </a>
+          <div className="auth-widget">
+            {authLoading ? (
+              <span className="auth-loading">{t(locale, "authLoading")}</span>
+            ) : authUser ? (
+              <div className="auth-profile">
+                {authUser.picture && (
+                  <img src={authUser.picture} alt={authUser.name} className="auth-avatar" referrerPolicy="no-referrer" />
+                )}
+                <span className="auth-name" title={authUser.email}>{authUser.name}</span>
+                <button
+                  type="button"
+                  className="auth-logout-btn"
+                  onClick={() => void handleLogout()}
+                  title={t(locale, "signOut")}
+                >
+                  {t(locale, "signOut")}
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                className="google-signin-btn"
+                onClick={handleGoogleSignIn}
+                disabled={signingIn}
+              >
+                <svg className="google-icon" viewBox="0 0 48 48" aria-hidden="true">
+                  <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"/>
+                  <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"/>
+                  <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"/>
+                  <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/>
+                </svg>
+                {signingIn ? t(locale, "signingIn") : t(locale, "signInGoogle")}
+              </button>
+            )}
+          </div>
           <button
             type="button"
             className="theme-toggle"
@@ -1213,6 +1327,13 @@ export default function App() {
           </div>
         </div>
       </header>
+
+      {authError && (
+        <div className="auth-error-banner" role="alert">
+          <span>{authError}</span>
+          <button type="button" onClick={() => setAuthError(null)} aria-label="Dismiss">✕</button>
+        </div>
+      )}
 
       <div className="content-nav-wrap">
         <div className="content-nav">
@@ -2451,6 +2572,21 @@ export default function App() {
           </div>
         </div>
       )}
+
+      <footer className="community-section">
+        <div className="community-info">
+          <p className="eyebrow">{t(locale, "communityTitle")}</p>
+          <p className="muted">{t(locale, "communityDesc")}</p>
+        </div>
+        <a
+          href="https://discord.gg/jQzGtQpta"
+          target="_blank"
+          rel="noopener noreferrer"
+          className="discord-link discord-link-large"
+        >
+          💬 {t(locale, "joinDiscord")} ↗
+        </a>
+      </footer>
     </div>
   );
 }

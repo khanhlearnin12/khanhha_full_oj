@@ -12,6 +12,8 @@ Tài liệu này mô tả cấu trúc và cách hoạt động của dự án **
 - **Bảo vệ quản lý**: tab Management (thêm/sửa bài, upload test/assets, tạo/sửa/xoá problemset) bị khoá bằng mật khẩu — chỉ host mới mở được.
 - **Queue chấm có giới hạn**: chỉ chấm 1 submission tại một thời điểm (có thể đặt 2 qua `JUDGE_MAX_CONCURRENT`), các submit đồng loạt xếp hàng thay vì chạy cùng lúc làm treo CPU (máy yếu / 40–60 học sinh nộp cùng lúc).
 - **Hỗ trợ `<bits/stdc++.h>` trên macOS**: tự chọn GNU GCC từ Homebrew (`g++-16`, `g++-15`...), hoặc dùng header tương thích `local-oj/compat/bits/stdc++.h` khi chỉ có Apple Clang.
+- **Đăng nhập Google OAuth 2.0**: xác thực Google ID token trên FastAPI bằng `google-auth`, lưu user vào SQLite (`oj_data/users.db`), cấp session JWT trong cookie `HttpOnly; Secure; SameSite=Lax`. Mọi request `/api/submit` và xem lịch sử submission yêu cầu đăng nhập (`401` nếu thiếu/sai).
+- **Community / Discord**: nút "Join Discord" ở topbar + khối Community cuối trang trỏ tới `https://discord.gg/jQzGtQpta` (`target="_blank" rel="noopener noreferrer"`).
 
 Luồng chính:
 1. Người dùng tạo bài và upload file `.zip` chứa test.
@@ -25,7 +27,9 @@ Luồng chính:
 
 ```text
 full_oj/
-├── .gitignore                # cấu hình bỏ qua file tạm/build/venv/oj_data khi push GitHub
+├── .gitignore                # cấu hình bỏ qua file tạm/build/venv/.env/oj_data khi push GitHub
+├── .env.example              # mẫu biến môi trường (kể cả Google OAuth + JWT)
+├── .env                      # (gitignored) secrets thật trên máy/server — KHÔNG commit
 ├── README.md                 # chạy nhanh
 ├── PROJECT_GUIDE.md          # tài liệu chi tiết (file này)
 ├── run.sh                    # chạy 1 lệnh (build frontend nếu cần + start backend)
@@ -60,7 +64,8 @@ full_oj/
     │   └── bits/stdc++.h     # header tương thích cho Apple Clang trên macOS
     ├── templates/
     │   └── index.html        # UI cũ (Jinja) dùng trực tiếp qua backend
-    └── oj_data/              # dữ liệu bài + test + problemsets (tạo lúc chạy, gitignored)
+    └── oj_data/              # dữ liệu bài + test + problemsets + users (tạo lúc chạy, gitignored)
+        ├── users.db          # SQLite: hồ sơ người dùng Google (google_sub, email, name, picture, created_at, last_login)
         ├── management_password.txt  # mật khẩu Management tự sinh (hoặc đặt qua MANAGEMENT_PASSWORD)
         ├── problemsets.json  # danh sách problemset (title, date_time, end_time, tags, status, status_updated_at, hash password, problem_ids)
         └── <problem_id>/
@@ -93,6 +98,7 @@ full_oj/
 - **Syntax highlighting**: `prismjs` (highlight cho C/C++/Python trong editor).
 - **Styling**: CSS thuần (`src/App.css`, `src/index.css`), không dùng UI library.
 - **Kiểu giao diện**: 1 trang (single-page) với 2 tab nội dung: **Gym** (giải đề: danh sách bài + đề + code + submit/kết quả + submissions) và **Management** (được khoá bằng mật khẩu host; sau khi mở khoá mới thêm bài/upload test/ảnh/PDF + quản lý bài/problemset). Có **dark/light theme**, **hiệu ứng tuyết** bật/tắt, **background slideshow** (đổi ảnh mỗi 10s, opacity 0.33) và **pháo hoa** khi pass hết test.
+- **Xác thực & cộng đồng**: topbar có nút **Sign in with Google** (chuyển tới `GET /api/auth/google/login`), trạng thái loading/error, và khi đã đăng nhập hiển thị avatar + tên + nút **Log out**; có nút **Join Discord** trên topbar và khối Community cuối trang (`https://discord.gg/jQzGtQpta`, `target="_blank" rel="noopener noreferrer"`).
 
 ### 3.2. Chạy frontend bằng công cụ gì
 
@@ -134,6 +140,7 @@ Các script (trong `package.json`):
 ### 3.5. Kiểu dữ liệu (frontend)
 
 Định nghĩa trong `src/types.ts`:
+- `AuthUser { id, email, name, picture, created_at, last_login }`
 - `Language = "cpp" | "c" | "python"`
 - `Verdict = "AC" | "WA" | "TLE" | "RE" | "CE"`
 - `ProblemAsset { name, url }` (dùng cho cả ảnh và PDF)
@@ -166,6 +173,7 @@ Các script (trong `package.json`):
 - `sessionRestored`: chặn ghi cookie trước khi khôi phục xong trạng thái lúc mount (tránh ghi đè cookie bằng state rỗng).
 - `managementToken` / `managementUnlocked` / `mgmtPasswordInput` / `mgmtUnlockMsg` / `mgmtUnlocking`: khoá tab Management bằng mật khẩu host (token lưu `localStorage` key `local-oj-management-token`, kiểm tra lại bằng `GET /api/management/status` lúc mount).
 - `showFireworks`: bật/tắt pháo hoa chúc mừng (tự tắt sau 4.5s bằng `useEffect`).
+- `authUser` / `authLoading` / `authError` / `signingIn`: trạng thái phiên Google (gọi `GET /api/auth/me` lúc mount; xử lý `?auth_error=1` sau callback thất bại).
 - `problems`: danh sách bài (`ProblemSummary[]`).
 - `selectedProblem`: bài đang chọn (`ProblemDetail | null`).
 - `expandedAssets`: map `url -> boolean`, quyết định asset ảnh/PDF nào đang mở preview (bấm "Xem/Ẩn" mới render).
@@ -207,6 +215,7 @@ Các script (trong `package.json`):
 - `handleCodeSubmit()`: `POST /api/submit` với `{ problem_id, problemset_id, language, code, time_limit }` (`problemset_id` lấy từ `activeProblemset?.id`, để trống khi làm bài unassigned); hiển thị kết quả, reload **submission theo đúng problemset**, lưu `submission_id`, bật pháo hoa nếu AC toàn bộ test. `fetchSubmissionDetail()` cũng gửi `problemset_id` để chỉ đọc được submission trong scope hiện tại.
 - `handleManagementUnlock()`: `POST /api/management/unlock` với `{ password }`; lưu token trả về vào `localStorage`, verify bằng `GET /api/management/status`, và nạp lại `GET /api/problemsets/manage` với header `X-Management-Token`.
 - `handleManagementLock()` / `mgmtFetch()`: xoá token, đưa tab Management về màn hình nhập mật khẩu; mọi request quản lý đều đi qua `mgmtFetch()` để tự gắn `X-Management-Token` và tự khoá nếu nhận `401`.
+- `handleGoogleSignIn()` / `handleLogout()`: chuyển tới `/api/auth/google/login` hoặc gọi `POST /api/auth/logout`; `handleCodeSubmit()` / `fetchSubmissions()` / `fetchSubmissionDetail()` xử lý `401` bằng banner yêu cầu đăng nhập lại.
 
 #### Hiển thị kết quả
 - Banner chúc mừng + pháo hoa khi `overall === "AC"`.
@@ -269,11 +278,21 @@ Các script (trong `package.json`):
 - **Template engine**: Jinja2 (dùng cho UI cũ ở `templates/index.html`).
 - **Upload file**: `python-multipart` (cần cho `UploadFile`/form).
 - **Chấm bài**: dùng `subprocess` để gọi trình biên dịch/chạy (`CPP_COMPILER_CMD`, `C_COMPILER_CMD`, `python3`); tự nhận diện compiler hỗ trợ `<bits/stdc++.h>` (xem mục 4.10).
-- **Lưu trữ**: filesystem (`oj_data/`), không dùng database.
+- **Lưu trữ**: filesystem (`oj_data/` cho bài/test/submissions/problemsets) + **SQLite** (`oj_data/users.db` cho hồ sơ người dùng Google).
+- **Xác thực**: `google-auth` (`id_token.verify_oauth2_token`), `PyJWT` (ký/kiểm tra session JWT), `requests` (đổi authorization code với Google OAuth 2.0 token endpoint).
 
-> Biến môi trường cấu hình (trong `local-oj/app.py`, xem thêm `docker-compose.yml`):
+> Biến môi trường cấu hình (đọc **duy nhất** từ `.env`/environment, không hardcode secret; xem `.env.example` và `docker-compose.yml`):
+> - `GOOGLE_CLIENT_ID` (**bắt buộc**): OAuth 2.0 Web Client ID; dùng làm `audience` khi verify Google ID token.
+> - `GOOGLE_CLIENT_SECRET` (**bắt buộc**): OAuth client secret dùng ở `/api/auth/google/callback` để đổi code.
+> - `GOOGLE_REDIRECT_URI` (**bắt buộc**): URI callback đã đăng ký trên Google, vd. `https://khanhhaoj.dev/api/auth/google/callback` (dev: `http://localhost:8000/api/auth/google/callback`).
+> - `JWT_SECRET_KEY` (**bắt buộc**): khoá bí mật ký session JWT (`python3 -c "import secrets; print(secrets.token_urlsafe(48))"`).
+> - `JWT_EXPIRE_HOURS` (mặc định `168` = 7 ngày): thời hạn cookie/JWT.
+> - `FRONTEND_BASE_URL` (mặc định `http://localhost:5173`): đích redirect sau đăng nhập & mặc định bật cookie `Secure` khi là `https://...`.
+> - `CORS_ORIGINS`: danh sách origin bổ sung (phân cách dấu phẩy); mặc định đã cho phép `http://localhost:5173`, `http://127.0.0.1:5173`, `http://localhost:8000`, `http://127.0.0.1:8000`, `https://khanhhaoj.dev`, `https://www.khanhhaoj.dev`.
+> - `AUTH_COOKIE_SECURE` (`true`/`false`, tuỳ chọn): ép bật/tắt cờ `Secure`; mặc định tự bật trên HTTPS.
+> - `AUTH_COOKIE_NAME` (mặc định `oj_session`): tên cookie session.
 > - `JUDGE_MAX_CONCURRENT` (mặc định `1`, khuyến nghị `1–2`): số submission chấm đồng thời.
-> - `MANAGEMENT_PASSWORD`: mật khẩu tab Management do host đặt. Nếu không đặt, backend tự tạo mật khẩu ngẫu nhiên, lưu tại `local-oj/oj_data/management_password.txt` (gitignored) và **in ra terminal khi khởi động**.
+> - `MANAGEMENT_PASSWORD`: mật khẩu tab Management do host đặt. Nếu không đặt, backend tự tạo mật khẩu ngẫu nhiên, lưu tại `~/.local-oj/management_password` (gitignored) và **in ra terminal khi khởi động**.
 > - `CPP_COMPILER` / `C_COMPILER`: chỉ định rõ trình biên dịch C++/C (tuỳ chọn; mặc định tự chọn).
 > - `JUDGE_MODE` (`local` | `docker`), `RUNNER_IMAGE`, `RUNNER_MEMORY`, `RUNNER_CPUS`, `RUNNER_PIDS`.
 
@@ -337,6 +356,24 @@ Khi upload ZIP:
 - Nếu tồn tại `local-oj-ui/dist/index.html`: trả bản build React (single-process mode), Spa fallback mọi path không phải `/api/*`.
 - Ngược lại trả `templates/index.html` (UI Jinja cũ).
 
+#### Auth endpoints (Google OAuth 2.0 + JWT cookie)
+
+| Endpoint | Mô tả |
+| --- | --- |
+| `GET /api/auth/google/login?next=/...` | Tạo `state` ngẫu nhiên lưu cookie `oj_oauth_state` (10 phút, HttpOnly/SameSite=Lax), redirect sang Google authorize URL với `client_id`, `redirect_uri=GOOGLE_REDIRECT_URI`, `scope=openid email profile`. |
+| `GET /api/auth/google/callback?code=...&state=...` | So khớp `state` (`hmac.compare_digest`), đổi `code` lấy `id_token` qua `https://oauth2.googleapis.com/token` dùng `GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET`/`GOOGLE_REDIRECT_URI`, verify ID token, upsert user, set cookie session JWT rồi redirect về `FRONTEND_BASE_URL`. Lỗi → redirect `?auth_error=1`. |
+| `POST /api/auth/google/token` | Nhận `{ credential }` (Google ID token từ `@react-oauth/google` nếu dùng), verify cùng cách, set cookie, trả `{ user }`. |
+| `GET /api/auth/me` | `401` nếu chưa đăng nhập / JWT sai hoặc hết hạn; ngược lại trả `{ user }` từ SQLite. |
+| `POST /api/auth/logout` | Xoá cookie session (`Max-Age=0`), trả `{ ok: true }`. |
+
+**Xác minh ID token (`_verify_google_id_token`)**: gọi `google.oauth2.id_token.verify_oauth2_token(raw_id_token, google_requests.Request(), audience=GOOGLE_CLIENT_ID)` (kiểm tra chữ ký RSA với Google JWKS, `exp`, `aud`, `iss`), sau đó kiểm tra thêm `iss ∈ {accounts.google.com, https://accounts.google.com}`, `aud == GOOGLE_CLIENT_ID` và `email_verified is True`. Chỉ lưu hồ sơ khi hợp lệ.
+
+**Session cookie**: tên `AUTH_COOKIE_NAME` (mặc định `oj_session`), payload JWT ký HS256 với `JWT_SECRET_KEY`, các cờ `HttpOnly`, `Secure` (tự bật trên HTTPS / `FRONTEND_BASE_URL=https://...` / `AUTH_COOKIE_SECURE=true`), `SameSite=Lax`, `Path=/`, `Max-Age=JWT_EXPIRE_HOURS*3600`.
+
+**Bảng `users` trong `oj_data/users.db`** (SQLite, tự tạo lúc import app): `id`, `google_sub` (UNIQUE), `email`, `email_verified`, `name`, `picture`, `created_at`, `last_login`. Lần đăng nhập đầu tạo bản ghi; các lần sau cập nhật `name`/`picture`/`email` và `last_login`.
+
+**Dependency bảo vệ**: `get_current_user` (`Depends`) đọc cookie, giải mã JWT, tra user trong DB; thiếu/sai/hết hạn → `401 Unauthorized`. Được gắn vào `POST /api/submit`, `GET /api/problems/{problem_id}/submissions`, `GET /api/problems/{problem_id}/submissions/{submission_id}`. Mỗi submission lưu thêm `user_id`, `user_email` (từ session, không nhận từ client).
+
 #### `POST /api/management/unlock` (JSON)
 - Body `{ password }`. Xác thực mật khẩu quản lý của host (`MANAGEMENT_PASSWORD` hoặc file `management_password.txt`); sai trả `403`, đúng trả `{ ok: true, token }`.
 - Token được gửi qua header **`X-Management-Token`** cho mọi endpoint quản lý; hết hạn sau 7 ngày không hoạt động (mỗi request hợp lệ gia hạn).
@@ -346,7 +383,7 @@ Khi upload ZIP:
 
 > **Tất cả endpoint thay đổi dữ liệu bên dưới đều yêu cầu `X-Management-Token` hợp lệ (thiếu/sai → `401`)**:
 > `POST/PUT/DELETE /api/problemsets*`, `GET /api/problemsets/manage`, `POST /api/problems`, `POST /api/problems/bulk-import`, `POST /api/problems/{id}/tests`, `PUT /api/problems/{id}`, `POST /api/problems/{id}/images`, `POST /api/problems/{id}/pdfs`.
-> Các endpoint đọc công khai (`GET /api/problems`, `GET /api/problems/{id}`, `GET /api/problemsets`, `GET /api/problems/{id}/assets/...`, `POST /api/submit`, submissions) **không** cần token để học sinh vẫn làm bài bình thường.
+> Các endpoint đọc công khai (`GET /api/problems`, `GET /api/problems/{id}`, `GET /api/problemsets`, `GET /api/problems/{id}/assets/...`) **không** cần token. Tuy nhiên `POST /api/submit` và các endpoint submission (`GET /api/problems/{id}/submissions*`) yêu cầu **đăng nhập Google** (cookie session JWT); thiếu/sai → `401`.
 
 #### `GET /api/problemsets`
 - Trả danh sách problemset công khai (`ProblemsetSummary[]`), không trả `password_hash`/`password_salt`, không lộ `problem_ids` nếu problemset đang đặt mật khẩu.
@@ -576,6 +613,34 @@ Khoá mật khẩu sau khi end:
   - Kết quả lưu ở `CPP_COMPILER_CMD` (và `C_COMPILER_CMD`), dùng trong `_run_submission()`; log `[Local OJ] C++ compiler: ...` in lúc khởi động để biết đang dùng compiler nào.
 - **Nếu muốn tự cài GNU GCC trên macOS**: `brew install gcc` rồi restart `./run.sh` (backend sẽ tự chọn `g++-N` mới nhất). Docker runner (`Dockerfile.runner`) dùng Debian `g++` nên vẫn có `<bits/stdc++.h>` nguyên bản.
 
+### 4.11. Thiết lập Google OAuth 2.0 trên server (`https://khanhhaoj.dev`)
+
+1. Vào **Google Cloud Console → APIs & Services → Credentials → Create Credentials → OAuth client ID** (Application type: **Web application**).
+2. Thêm vào **Authorized JavaScript origins**:
+   - `http://localhost:5173`, `http://localhost:8000`
+   - `https://khanhhaoj.dev`
+3. Thêm vào **Authorized redirect URIs**:
+   - `http://localhost:8000/api/auth/google/callback` (dev)
+   - `https://khanhhaoj.dev/api/auth/google/callback` (production — phải khớp `GOOGLE_REDIRECT_URI`)
+4. Tạo file `.env` trên server (đã gitignored, **không** commit; copy từ `.env.example`) với các biến bắt buộc:
+   ```env
+   GOOGLE_CLIENT_ID=...apps.googleusercontent.com
+   GOOGLE_CLIENT_SECRET=...
+   GOOGLE_REDIRECT_URI=https://khanhhaoj.dev/api/auth/google/callback
+   JWT_SECRET_KEY=<chuỗi ngẫu nhiên >= 48 ký tự>
+   FRONTEND_BASE_URL=https://khanhhaoj.dev
+   CORS_ORIGINS=https://khanhhaoj.dev,http://localhost:5173,http://localhost:8000
+   ```
+   Sinh secret: `python3 -c "import secrets; print(secrets.token_urlsafe(48))"`.
+5. Cài dependency mới vào venv/service đang chạy backend:
+   ```bash
+   cd /home/khanhserver/khanhha_full_oj/local-oj
+   .venv/bin/python -m pip install -r requirements.txt   # google-auth, PyJWT, requests
+   ```
+   (Nếu chạy Docker: `docker compose build local-oj && docker compose up -d local-oj`; compose tự truyền biến từ `.env` sang container.)
+6. Deploy & restart: `git pull` + `sudo systemctl restart local-oj` (workflow `.github/workflows/deploy.yml` **không** ghi đè `.env` hay `local-oj/oj_data/`). Nếu service dùng `./run.sh`, script tự `source .env` và tự cài `requirements.txt`.
+7. Kiểm tra: mở `https://khanhhaoj.dev` → bấm **Sign in with Google** → sau khi redirect về, topbar hiện tên/avatar; `GET /api/auth/me` trả `{ user }`; `POST /api/submit` hoạt động; `POST /api/auth/logout` xoá cookie.
+
 ---
 
 ## 5. Lưu ý / giới hạn (quan trọng khi dùng cá nhân)
@@ -590,6 +655,9 @@ Khoá mật khẩu sau khi end:
 - **Server cũ trên cổng 8000**: sau khi cập nhật code, phải restart uvicorn nếu không sẽ gặp `405/404` ở `/api/management/unlock` và UI/API lệch phiên bản (`./run.sh` có cảnh báo phát hiện sớm).
 - **macOS + `<bits/stdc++.h>`**: tự động xử lý (xem mục 4.10). Nếu vẫn `CE`, kiểm tra dòng `[Local OJ] C++ compiler:` trong terminal và thử `CPP_COMPILER=/opt/homebrew/bin/g++-16 ./run.sh`.
 - **Cookie phiên**: `local-oj-session` chỉ lưu trạng thái UI + token mở khoá ở phía browser (7 ngày, `SameSite=Lax`); token vẫn nằm trong memory backend nên restart backend phải nhập lại mật khẩu. Problemset đã end tự động vô hiệu token cũ dù cookie còn.
+- **Cookie đăng nhập Google**: `oj_session` (JWT, `HttpOnly; Secure; SameSite=Lax`, mặc định 7 ngày) khác với `local-oj-session` (chỉ trạng thái UI). Đăng nhập là bắt buộc để nộp bài/xem submissions; JWT ký bằng `JWT_SECRET_KEY` nên **không đổi secret khi đang có người dùng đăng nhập** (sẽ làm hết hạn tất cả session).
+- **CI/CD & dữ liệu server**: `.github/workflows/deploy.yml` chỉ `git pull` + `sudo systemctl restart local-oj`; `.env`, `local-oj/oj_data/users.db`, bài/test/submissions đều nằm ngoài git (gitignored) nên không bị ghi đè khi deploy. Luôn cài `requirements.txt` mới trước/sau khi restart nếu chạy trực tiếp bằng systemd.
+- **HTTPS bắt buộc trên production**: `FRONTEND_BASE_URL=https://khanhhaoj.dev` → cookie tự bật `Secure`. Với dev HTTP cục bộ, cookie không được gắn `Secure` để browser vẫn lưu được; có thể ép bằng `AUTH_COOKIE_SECURE=true/false`.
 
 ## 6. Ý tưởng mở rộng (nếu cần)
 - Thêm `requirements.txt` / `pyproject.toml` cho backend.
@@ -895,6 +963,27 @@ Ba yêu cầu xử lý (máy CPU Intel gen 7, 40–60 học sinh dùng cùng lú
 - **Kiểm tra**:
   - `npm --prefix local-oj-ui run lint` (pass).
   - `npm --prefix local-oj-ui run build` (pass).
+
+### 24) Discord community + Google OAuth 2.0 (FastAPI + React)
+
+Hai yêu cầu: (1) nút tham gia Discord `https://discord.gg/jQzGtQpta`, (2) đăng nhập Google production-ready với xác minh ID token trên backend, user lưu DB, cookie JWT HttpOnly/Secure/SameSite=Lax, bảo vệ endpoint nộp/submission.
+
+#### (1) Community / Discord
+- `local-oj-ui/src/App.tsx`: nút **Join Discord** trên topbar + khối `<footer className="community-section">` cuối trang, cả hai dùng `href="https://discord.gg/jQzGtQpta" target="_blank" rel="noopener noreferrer"`.
+- `local-oj-ui/src/App.css`: style `.discord-link`, `.community-section`; `i18n.ts` thêm key `communityTitle`, `communityDesc`, `joinDiscord` cho VI/EN/繁中.
+
+#### (2) Google OAuth 2.0 + session
+- **Backend `local-oj/app.py`**:
+  - Thêm `google-auth`, `PyJWT`, `requests` vào `requirements.txt`; mọi secret đọc từ env (`.env`): `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`, `JWT_SECRET_KEY` (+ `JWT_EXPIRE_HOURS`, `FRONTEND_BASE_URL`, `CORS_ORIGINS`, `AUTH_COOKIE_SECURE`, `AUTH_COOKIE_NAME`). Không hardcode.
+  - CORS mở rộng: localhost:5173/8000 + `https://khanhhaoj.dev` + `FRONTEND_BASE_URL` + `CORS_ORIGINS`, `allow_credentials=True`.
+  - SQLite `oj_data/users.db` (bảng `users` với `google_sub UNIQUE`, `email`, `email_verified`, `name`, `picture`, `created_at`, `last_login`): tạo user lần đầu, cập nhật `last_login` các lần sau.
+  - `_verify_google_id_token()` gọi `id_token.verify_oauth2_token(..., audience=GOOGLE_CLIENT_ID)` + kiểm tra `iss`, `aud`, `email_verified == True`.
+  - Flow chính: `GET /api/auth/google/login` (state cookie chống CSRF) → `GET /api/auth/google/callback` (đổi code qua Google token endpoint, verify ID token, upsert user, set cookie JWT, redirect về `FRONTEND_BASE_URL`). Ngoài ra hỗ trợ `POST /api/auth/google/token` cho `@react-oauth/google`, `GET /api/auth/me`, `POST /api/auth/logout`.
+  - Cookie `oj_session`: JWT HS256, `HttpOnly`, `Secure` (tự bật trên HTTPS/production), `SameSite=Lax`, hạn `JWT_EXPIRE_HOURS`.
+  - Dependency `get_current_user` gắn vào `POST /api/submit`, `GET /api/problems/{id}/submissions`, `GET .../submissions/{sid}` → `401` khi thiếu/sai; submission lưu thêm `user_id`/`user_email` từ session.
+- **Frontend**: `types.ts` thêm `AuthUser`; `App.tsx` thêm state auth, gọi `/api/auth/me` lúc mount, nút **Sign in with Google** (`window.location.assign("/api/auth/google/login")`), loading/error banner (gồm `?auth_error=1`), hiển thị avatar/tên + nút **Log out**, xử lý `401` khi submit/xem submissions; i18n + CSS tương ứng.
+- **Cấu hình server / CI-CD**: cập nhật `.env.example`, `docker-compose.yml` (truyền biến auth từ `.env`, không ghi file), `PROJECT_GUIDE.md` mục 4.11. `.github/workflows/deploy.yml` giữ nguyên (chỉ pull + restart, không đụng `.env`/`oj_data`).
+- **Kiểm tra**: `python3 -m py_compile local-oj/app.py`, `npm --prefix local-oj-ui run build`, `npm --prefix local-oj-ui run lint` (0 warning); test uvicorn tạm với env test: 401 trên endpoint protected, redirect login có state cookie, state sai bị từ chối, JWT bị sửa bị từ chối, `/api/auth/me` trả user, logout xoá cookie, CORS dev + prod đều đúng; dữ liệu thật trong `local-oj/oj_data/` không bị đụng.
 
 ### problem_meet
 

@@ -1359,3 +1359,113 @@ hr { border: 0; border-top: 1px solid var(--border); margin: 16px 0; }
   font-size: 11px;
   color: var(--muted);
 }
+
+/* Community / Discord link */
+.discord-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(88, 101, 242, 0.6);
+  background: rgba(88, 101, 242, 0.2);
+  color: #f8fafc;
+  font-size: 13px;
+  font-weight: 600;
+  text-decoration: none;
+  white-space: nowrap;
+  transition: background 0.15s, border-color 0.15s;
+}
+.discord-link:hover {
+  background: rgba(88, 101, 242, 0.38);
+  border-color: #8b96ff;
+  text-decoration: none;
+}
+.community-section {
+  position: relative;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin: 24px auto 36px;
+  padding: 18px 22px;
+  width: min(1180px, calc(100% - 48px));
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--panel);
+  box-shadow: var(--shadow);
+}
+.community-info .eyebrow { margin: 0 0 4px; }
+.community-info .muted { margin: 0; font-size: 13px; }
+.discord-link-large { font-size: 14px; }
+
+/* Google OAuth / session widget */
+.auth-widget { display: flex; align-items: center; }
+.auth-loading { font-size: 12px; color: #cbd5e1; }
+.google-signin-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  width: auto;
+  margin: 0;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  background: #ffffff;
+  color: #1f2937;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.google-signin-btn:hover { background: #f1f5f9; }
+.google-signin-btn:disabled { opacity: 0.65; cursor: default; }
+.google-icon { width: 16px; height: 16px; flex: 0 0 auto; }
+.auth-profile { display: flex; align-items: center; gap: 8px; }
+.auth-avatar {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  object-fit: cover;
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  background: #fff;
+}
+.auth-name { font-size: 13px; font-weight: 600; max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.auth-logout-btn {
+  width: auto;
+  margin: 0;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--topbar-text);
+  font-size: 12px;
+  cursor: pointer;
+}
+.auth-logout-btn:hover { background: rgba(255, 255, 255, 0.18); }
+.auth-error-banner {
+  position: relative;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 20px;
+  background: var(--danger-bg);
+  color: var(--danger-text);
+  font-size: 13px;
+  border-bottom: 1px solid var(--border);
+}
+.auth-error-banner button {
+  width: auto;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+@media (max-width: 900px) {
+  .topbar { flex-wrap: wrap; gap: 10px; }
+  .topbar-right { flex-wrap: wrap; }
+}

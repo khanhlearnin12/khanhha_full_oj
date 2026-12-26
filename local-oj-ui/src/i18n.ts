@@ -198,6 +198,17 @@ const vi = {
   bulkFailedCount: "Lỗi: {count}",
   bulkOverwrittenTag: "ghi đè",
   bulkAssignedToPs: "Đã gán vào problemset: {title}",
+  // Community & Google auth
+  communityTitle: "Cộng đồng",
+  communityDesc: "Tham gia server Discord để trao đổi ý tưởng, hỏi đáp và cùng luyện tập.",
+  joinDiscord: "Tham gia Discord",
+  signInGoogle: "Đăng nhập với Google",
+  signingIn: "Đang chuyển tới Google...",
+  signOut: "Đăng xuất",
+  authLoading: "Đang tải phiên...",
+  authError: "Đăng nhập Google thất bại. Vui lòng thử lại.",
+  authRequired: "Vui lòng đăng nhập với Google để nộp bài và xem lịch sử submission.",
+  authSessionExpired: "Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại với Google.",
 };
 
 type Key = keyof typeof vi;
@@ -394,6 +405,17 @@ const en: Record<Key, string> = {
   bulkFailedCount: "Failed: {count}",
   bulkOverwrittenTag: "overwritten",
   bulkAssignedToPs: "Assigned to problemset: {title}",
+  // Community & Google auth
+  communityTitle: "Community",
+  communityDesc: "Join our Discord server to discuss ideas, ask questions and practice together.",
+  joinDiscord: "Join Discord",
+  signInGoogle: "Sign in with Google",
+  signingIn: "Redirecting to Google...",
+  signOut: "Log out",
+  authLoading: "Loading session...",
+  authError: "Google sign-in failed. Please try again.",
+  authRequired: "Please sign in with Google to submit code and view your submission history.",
+  authSessionExpired: "Your session has expired. Please sign in with Google again.",
 };
 
 const zhTW: Record<Key, string> = {
@@ -588,6 +610,17 @@ const zhTW: Record<Key, string> = {
   bulkFailedCount: "失敗：{count}",
   bulkOverwrittenTag: "覆蓋",
   bulkAssignedToPs: "已加入題單：{title}",
+  // Community & Google auth
+  communityTitle: "社群",
+  communityDesc: "加入 Discord 伺服器，一起討論題目、提問與練習。",
+  joinDiscord: "加入 Discord",
+  signInGoogle: "使用 Google 登入",
+  signingIn: "正在跳轉至 Google...",
+  signOut: "登出",
+  authLoading: "正在載入登入狀態...",
+  authError: "Google 登入失敗，請再試一次。",
+  authRequired: "請先使用 Google 登入，才能提交程式碼並查看提交紀錄。",
+  authSessionExpired: "登入工作階段已過期，請重新使用 Google 登入。",
 };
 
 const DICT: Record<Locale, Record<Key, string>> = { vi, en, "zh-TW": zhTW };

@@ -7,20 +7,26 @@ import os
 import re
 import secrets
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import threading
 import time
 import zipfile
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import List, Optional
+from urllib.parse import urlencode
 
+import jwt
+import requests as http_requests
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from google.auth.transport import requests as google_requests
+from google.oauth2 import id_token as google_id_token
 from pydantic import BaseModel
 
 app = FastAPI(title="Local CSES-Style OJ")
@@ -29,13 +35,393 @@ DATA_DIR = BASE_DIR / "oj_data"
 DATA_DIR.mkdir(exist_ok=True)
 UI_DIST = BASE_DIR.parent / "local-oj-ui" / "dist"
 
+# --- Auth / env config (production-ready; no hardcoded secrets) ---
+GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "").strip()
+GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "").strip()
+GOOGLE_REDIRECT_URI = os.getenv("GOOGLE_REDIRECT_URI", "").strip()
+JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY", "").strip()
+JWT_ALGORITHM = "HS256"
+JWT_EXPIRE_HOURS = max(1, int(os.getenv("JWT_EXPIRE_HOURS", "168") or "168"))  # default 7 days
+AUTH_COOKIE_NAME = os.getenv("AUTH_COOKIE_NAME", "oj_session").strip() or "oj_session"
+AUTH_COOKIE_SECURE = os.getenv("AUTH_COOKIE_SECURE", "").strip().lower() in {"1", "true", "yes"}
+FRONTEND_BASE_URL = os.getenv("FRONTEND_BASE_URL", "http://localhost:5173").strip().rstrip("/")
+# Comma-separated extra origins, e.g. "https://khanhhaoj.dev,https://www.khanhhaoj.dev"
+EXTRA_CORS_ORIGINS = [o.strip().rstrip("/") for o in os.getenv("CORS_ORIGINS", "").split(",") if o.strip()]
+
+def _cors_origins() -> list[str]:
+    base = [
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:8000",
+        "http://127.0.0.1:8000",
+        "https://khanhhaoj.dev",
+        "https://www.khanhhaoj.dev",
+    ]
+    if FRONTEND_BASE_URL:
+        base.append(FRONTEND_BASE_URL)
+    base.extend(EXTRA_CORS_ORIGINS)
+    # de-dupe while preserving order
+    seen = set()
+    out = []
+    for o in base:
+        if o and o not in seen:
+            seen.add(o)
+            out.append(o)
+    return out
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:8000", "http://127.0.0.1:8000"],
+    allow_origins=_cors_origins(),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+USERS_DB = DATA_DIR / "users.db"
+_USERS_DB_LOCK = threading.Lock()
+
+
+def _db_connect() -> sqlite3.Connection:
+    conn = sqlite3.connect(str(USERS_DB), timeout=10)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_users_db() -> None:
+    with _USERS_DB_LOCK:
+        conn = _db_connect()
+        try:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS users (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    google_sub TEXT NOT NULL UNIQUE,
+                    email TEXT NOT NULL,
+                    email_verified INTEGER NOT NULL DEFAULT 0,
+                    name TEXT NOT NULL DEFAULT '',
+                    picture TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    last_login TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_users_email ON users(email)")
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def upsert_google_user(*, google_sub: str, email: str, email_verified: bool, name: str, picture: str) -> dict:
+    now = _now_iso()
+    with _USERS_DB_LOCK:
+        conn = _db_connect()
+        try:
+            row = conn.execute("SELECT * FROM users WHERE google_sub = ?", (google_sub,)).fetchone()
+            if row is None:
+                cur = conn.execute(
+                    """
+                    INSERT INTO users (google_sub, email, email_verified, name, picture, created_at, last_login)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (google_sub, email, 1 if email_verified else 0, name, picture, now, now),
+                )
+                conn.commit()
+                user_id = int(cur.lastrowid)
+            else:
+                conn.execute(
+                    """
+                    UPDATE users
+                    SET email = ?, email_verified = ?, name = ?, picture = ?, last_login = ?
+                    WHERE google_sub = ?
+                    """,
+                    (email, 1 if email_verified else 0, name, picture, now, google_sub),
+                )
+                conn.commit()
+                user_id = int(row["id"])
+            out = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+            conn.commit()
+            return dict(out) if out else {}
+        finally:
+            conn.close()
+
+
+def get_user_by_id(user_id: int) -> Optional[dict]:
+    with _USERS_DB_LOCK:
+        conn = _db_connect()
+        try:
+            row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+            return dict(row) if row else None
+        finally:
+            conn.close()
+
+
+def _public_user(u: dict) -> dict:
+    return {
+        "id": u.get("id"),
+        "email": u.get("email", ""),
+        "name": u.get("name", ""),
+        "picture": u.get("picture", ""),
+        "created_at": u.get("created_at", ""),
+        "last_login": u.get("last_login", ""),
+    }
+
+
+def _require_auth_config() -> None:
+    missing = []
+    if not GOOGLE_CLIENT_ID:
+        missing.append("GOOGLE_CLIENT_ID")
+    if not GOOGLE_CLIENT_SECRET:
+        missing.append("GOOGLE_CLIENT_SECRET")
+    if not GOOGLE_REDIRECT_URI:
+        missing.append("GOOGLE_REDIRECT_URI")
+    if not JWT_SECRET_KEY:
+        missing.append("JWT_SECRET_KEY")
+    if missing:
+        raise HTTPException(status_code=500, detail=f"Auth chưa được cấu hình: thiếu {', '.join(missing)}")
+
+
+def _issue_session_jwt(user: dict) -> str:
+    _require_auth_config()
+    now = datetime.now(timezone.utc)
+    payload = {
+        "sub": str(user["id"]),
+        "email": user.get("email", ""),
+        "name": user.get("name", ""),
+        "iat": int(now.timestamp()),
+        "exp": int((now + timedelta(hours=JWT_EXPIRE_HOURS)).timestamp()),
+    }
+    return jwt.encode(payload, JWT_SECRET_KEY, algorithm=JWT_ALGORITHM)
+
+
+def _cookie_secure(request: Request) -> bool:
+    # Explicit env wins; otherwise secure when behind https / production base url.
+    if os.getenv("AUTH_COOKIE_SECURE", "").strip():
+        return AUTH_COOKIE_SECURE
+    if FRONTEND_BASE_URL.startswith("https://"):
+        return True
+    xf_proto = (request.headers.get("x-forwarded-proto") or "").lower()
+    return xf_proto == "https" or request.url.scheme == "https"
+
+
+def _set_session_cookie(response, request: Request, token: str) -> None:
+    response.set_cookie(
+        key=AUTH_COOKIE_NAME,
+        value=token,
+        max_age=JWT_EXPIRE_HOURS * 3600,
+        httponly=True,
+        secure=_cookie_secure(request),
+        samesite="Lax",
+        path="/",
+    )
+
+
+def _clear_session_cookie(response, request: Request) -> None:
+    response.delete_cookie(
+        key=AUTH_COOKIE_NAME,
+        path="/",
+        httponly=True,
+        secure=_cookie_secure(request),
+        samesite="Lax",
+    )
+
+
+def _decode_session_token(token: str) -> dict:
+    _require_auth_config()
+    try:
+        return jwt.decode(token, JWT_SECRET_KEY, algorithms=[JWT_ALGORITHM])
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(status_code=401, detail="Phiên đăng nhập đã hết hạn.")
+    except jwt.InvalidTokenError:
+        raise HTTPException(status_code=401, detail="Phiên đăng nhập không hợp lệ.")
+
+
+def get_current_user(request: Request) -> dict:
+    token = request.cookies.get(AUTH_COOKIE_NAME)
+    if not token:
+        raise HTTPException(status_code=401, detail="Chưa đăng nhập.")
+    payload = _decode_session_token(token)
+    sub = str(payload.get("sub") or "").strip()
+    if not sub.isdigit():
+        raise HTTPException(status_code=401, detail="Phiên đăng nhập không hợp lệ.")
+    user = get_user_by_id(int(sub))
+    if not user:
+        raise HTTPException(status_code=401, detail="Tài khoản không tồn tại.")
+    return user
+
+
+def get_optional_user(request: Request) -> Optional[dict]:
+    token = request.cookies.get(AUTH_COOKIE_NAME)
+    if not token:
+        return None
+    try:
+        payload = _decode_session_token(token)
+        sub = str(payload.get("sub") or "").strip()
+        if not sub.isdigit():
+            return None
+        return get_user_by_id(int(sub))
+    except Exception:
+        return None
+
+
+init_users_db()
+
+@app.on_event("startup")
+def _startup_init() -> None:
+    init_users_db()
+
+
+# ------------------------- Google OAuth 2.0 / Session auth -------------------------
+GOOGLE_AUTHORIZE_URL = "https://accounts.google.com/o/oauth2/v2/auth"
+GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
+GOOGLE_ISSUERS = {"accounts.google.com", "https://accounts.google.com"}
+OAUTH_STATE_COOKIE = "oj_oauth_state"
+
+
+class GoogleCredential(BaseModel):
+    credential: str
+
+
+def _verify_google_id_token(raw_id_token: str) -> dict:
+    """Strictly verify Google ID token signature, aud, iss and email_verified."""
+    _require_auth_config()
+    try:
+        claims = google_id_token.verify_oauth2_token(
+            raw_id_token,
+            google_requests.Request(),
+            audience=GOOGLE_CLIENT_ID,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=401, detail=f"Google ID token không hợp lệ: {exc}")
+    if claims.get("iss") not in GOOGLE_ISSUERS:
+        raise HTTPException(status_code=401, detail="Google ID token có issuer không hợp lệ.")
+    if claims.get("aud") != GOOGLE_CLIENT_ID:
+        raise HTTPException(status_code=401, detail="Google ID token có audience không khớp GOOGLE_CLIENT_ID.")
+    if claims.get("email_verified") is not True:
+        raise HTTPException(status_code=401, detail="Tài khoản Google chưa xác thực email.")
+    email = str(claims.get("email") or "").strip()
+    if not email:
+        raise HTTPException(status_code=401, detail="Google ID token thiếu email.")
+    return {
+        "google_sub": str(claims.get("sub") or ""),
+        "email": email,
+        "email_verified": True,
+        "name": str(claims.get("name") or email.split("@")[0]),
+        "picture": str(claims.get("picture") or ""),
+    }
+
+
+def _session_response(request: Request, identity: dict) -> JSONResponse:
+    user = upsert_google_user(**identity)
+    token = _issue_session_jwt(user)
+    response = JSONResponse({"user": _public_user(user)})
+    _set_session_cookie(response, request, token)
+    return response
+
+
+@app.get("/api/auth/google/login")
+async def auth_google_login(request: Request, next: str = ""):
+    """Bắt đầu OAuth 2.0 authorization-code flow (dùng cho nút Sign in with Google)."""
+    _require_auth_config()
+    state = secrets.token_urlsafe(24)
+    safe_next = next if (next.startswith("/") and not next.startswith("//")) else ""
+    params = {
+        "client_id": GOOGLE_CLIENT_ID,
+        "redirect_uri": GOOGLE_REDIRECT_URI,
+        "response_type": "code",
+        "scope": "openid email profile",
+        "state": state,
+        "access_type": "online",
+        "prompt": "select_account",
+        "include_granted_scopes": "true",
+    }
+    response = RedirectResponse(url=f"{GOOGLE_AUTHORIZE_URL}?{urlencode(params)}")
+    response.set_cookie(
+        key=OAUTH_STATE_COOKIE,
+        value=f"{state}|{safe_next}",
+        max_age=600,
+        httponly=True,
+        secure=_cookie_secure(request),
+        samesite="Lax",
+        path="/",
+    )
+    return response
+
+
+def _auth_redirect_error() -> RedirectResponse:
+    """Trả về frontend kèm cờ lỗi để UI hiển thị trạng thái thất bại."""
+    sep = "&" if "?" in FRONTEND_BASE_URL else "?"
+    response = RedirectResponse(url=f"{FRONTEND_BASE_URL}{sep}auth_error=1", status_code=303)
+    response.delete_cookie(OAUTH_STATE_COOKIE, path="/")
+    return response
+
+
+@app.get("/api/auth/google/callback")
+async def auth_google_callback(request: Request, code: str = "", state: str = "", error: str = ""):
+    """Đổi authorization code lấy ID token, verify nghiêm ngặt rồi cấp session JWT cookie."""
+    _require_auth_config()
+    saved = request.cookies.get(OAUTH_STATE_COOKIE, "")
+    expected_state, _, safe_next = saved.partition("|")
+    if error or not code or not state or not hmac.compare_digest(state, expected_state):
+        return _auth_redirect_error()
+
+    try:
+        token_res = await asyncio.to_thread(
+            http_requests.post,
+            GOOGLE_TOKEN_URL,
+            data={
+                "code": code,
+                "client_id": GOOGLE_CLIENT_ID,
+                "client_secret": GOOGLE_CLIENT_SECRET,
+                "redirect_uri": GOOGLE_REDIRECT_URI,
+                "grant_type": "authorization_code",
+            },
+            timeout=10,
+        )
+        token_res.raise_for_status()
+        payload = token_res.json()
+    except Exception:
+        return _auth_redirect_error()
+
+    raw_id_token = str(payload.get("id_token") or "")
+    if not raw_id_token:
+        return _auth_redirect_error()
+
+    try:
+        identity = _verify_google_id_token(raw_id_token)
+        user = upsert_google_user(**identity)
+        jwt_token = _issue_session_jwt(user)
+    except HTTPException:
+        return _auth_redirect_error()
+
+    target = f"{FRONTEND_BASE_URL}{safe_next}" if safe_next else FRONTEND_BASE_URL
+    response = RedirectResponse(url=target, status_code=303)
+    _set_session_cookie(response, request, jwt_token)
+    response.delete_cookie(OAUTH_STATE_COOKIE, path="/")
+    return response
+
+
+@app.post("/api/auth/google/token")
+async def auth_google_token(body: GoogleCredential, request: Request):
+    """Đăng nhập bằng Google ID token (dùng với @react-oauth/google nếu bật)."""
+    identity = _verify_google_id_token(body.credential)
+    return _session_response(request, identity)
+
+
+@app.get("/api/auth/me")
+async def auth_me(user: dict = Depends(get_current_user)):
+    return {"user": _public_user(user)}
+
+
+@app.post("/api/auth/logout")
+async def auth_logout(request: Request):
+    response = JSONResponse({"ok": True})
+    _clear_session_cookie(response, request)
+    return response
+
 
 templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 
@@ -715,6 +1101,9 @@ class Submission(BaseModel):
     time_limit: float = 1.0  # giây
     # Submission được tách riêng theo problemset. Để trống khi làm bài ở chế độ "Bài tập khác".
     problemset_id: str = ""
+    # Gắn bởi /api/submit sau khi xác thực session (không nhận trực tiếp từ client).
+    user_id: Optional[int] = None
+    user_email: str = ""
 
 
 def submissions_scope_dir(problem_id: str, problemset_id: str) -> Path:
@@ -763,6 +1152,8 @@ def save_submission(problem_id: str, sub: Submission, result: dict) -> dict:
         "compile_error": result.get("compile_error"),
         "results": result.get("results", []),
         "created_at": ts,
+        "user_id": getattr(sub, "user_id", None),
+        "user_email": getattr(sub, "user_email", ""),
     }
     (subs_dir / f"{sid}.json").write_text(json.dumps(entry, ensure_ascii=False), encoding="utf-8")
     return entry
@@ -1772,7 +2163,7 @@ def _run_submission(sub: Submission) -> dict:
 
 
 @app.post("/api/submit")
-async def submit_code(sub: Submission):
+async def submit_code(sub: Submission, user: dict = Depends(get_current_user)):
     # Queue có giới hạn: chỉ cho JUDGE_MAX_CONCURRENT submission chạy cùng lúc.
     # Các request dư sẽ xếp hàng (await semaphore) thay vì chạy đồng loạt và làm treo máy.
     sem = _get_judge_semaphore()
@@ -1781,13 +2172,15 @@ async def submit_code(sub: Submission):
     except asyncio.TimeoutError:
         raise HTTPException(status_code=503, detail="Hệ thống chấm đang bận, vui lòng thử lại sau.")
     try:
+        sub.user_id = user["id"]
+        sub.user_email = user.get("email", "")
         return await asyncio.to_thread(_run_submission, sub)
     finally:
         sem.release()
 
 
 @app.get("/api/problems/{problem_id}/submissions")
-async def list_submissions(problem_id: str, problemset_id: str = ""):
+async def list_submissions(problem_id: str, problemset_id: str = "", user: dict = Depends(get_current_user)):
     p_dir = DATA_DIR / problem_id
     if not p_dir.exists():
         raise HTTPException(status_code=404, detail="Không tìm thấy bài tập.")
@@ -1821,7 +2214,7 @@ async def list_submissions(problem_id: str, problemset_id: str = ""):
 
 
 @app.get("/api/problems/{problem_id}/submissions/{submission_id}")
-async def get_submission(problem_id: str, submission_id: str, problemset_id: str = ""):
+async def get_submission(problem_id: str, submission_id: str, problemset_id: str = "", user: dict = Depends(get_current_user)):
     p_dir = DATA_DIR / problem_id
     if not p_dir.exists():
         raise HTTPException(status_code=404, detail="Không tìm thấy bài tập.")

@@ -1,3 +1,12 @@
+export interface AuthUser {
+  id: number;
+  email: string;
+  name: string;
+  picture: string;
+  created_at: string;
+  last_login: string;
+}
+
 export type Language = "cpp" | "c" | "python";
 
 export type Verdict = "AC" | "WA" | "TLE" | "RE" | "CE";

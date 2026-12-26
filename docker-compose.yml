@@ -22,6 +22,16 @@ services:
       JUDGE_MAX_CONCURRENT: ${JUDGE_MAX_CONCURRENT:-1}
       # Mật khẩu Management (để trống => tự tạo ở oj_data/management_password.txt)
       MANAGEMENT_PASSWORD: ${MANAGEMENT_PASSWORD:-}
+      # Google OAuth 2.0 + JWT session (đọc từ .env trên server, không ghi đè file)
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      GOOGLE_REDIRECT_URI: ${GOOGLE_REDIRECT_URI:-}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-}
+      JWT_EXPIRE_HOURS: ${JWT_EXPIRE_HOURS:-168}
+      FRONTEND_BASE_URL: ${FRONTEND_BASE_URL:-http://localhost:5173}
+      CORS_ORIGINS: ${CORS_ORIGINS:-}
+      AUTH_COOKIE_SECURE: ${AUTH_COOKIE_SECURE:-}
+      AUTH_COOKIE_NAME: ${AUTH_COOKIE_NAME:-oj_session}
     volumes:
       # Giữ toàn bộ bài tập, bộ test, ảnh/PDF, submissions & problemsets bền vững
       - ./local-oj/oj_data:/app/local-oj/oj_data
