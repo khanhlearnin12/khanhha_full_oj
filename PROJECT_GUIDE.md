@@ -9,10 +9,10 @@ Tài liệu này mô tả cấu trúc và cách hoạt động của dự án **
   - **Frontend** (`local-oj-ui/`): React SPA, gọi API `/api/*`.
   - **Backend** (`local-oj/`): FastAPI phục vụ API + lưu test + biên dịch/chạy code.
   - **Dữ liệu** (`local-oj/oj_data/`): lưu metadata bài, cặp test `.in/.out`, submissions, problemsets và mật khẩu quản lý (`management_password.txt`) trên đĩa.
-- **Bảo vệ quản lý**: tab Management (thêm/sửa bài, upload test/assets, tạo/sửa/xoá problemset) bị khoá bằng mật khẩu — chỉ host mới mở được.
+- **Bảo vệ quản lý & RBAC**: tab **Management / Admin** chỉ hiện khi user đăng nhập Google có `role = admin` (tự cấp cho email trong `ADMIN_EMAILS`); các endpoint quản lý yêu cầu `role = admin` hoặc token mật khẩu Management (legacy). Có `ta` (xem mọi submission, không quản lý) và `user` (chỉ xem submission của mình).
 - **Queue chấm có giới hạn**: chỉ chấm 1 submission tại một thời điểm (có thể đặt 2 qua `JUDGE_MAX_CONCURRENT`), các submit đồng loạt xếp hàng thay vì chạy cùng lúc làm treo CPU (máy yếu / 40–60 học sinh nộp cùng lúc).
 - **Hỗ trợ `<bits/stdc++.h>` trên macOS**: tự chọn GNU GCC từ Homebrew (`g++-16`, `g++-15`...), hoặc dùng header tương thích `local-oj/compat/bits/stdc++.h` khi chỉ có Apple Clang.
-- **Đăng nhập Google OAuth 2.0**: xác thực Google ID token trên FastAPI bằng `google-auth`, lưu user vào SQLite (`oj_data/users.db`), cấp session JWT trong cookie `HttpOnly; Secure; SameSite=Lax`. Mọi request `/api/submit` và xem lịch sử submission yêu cầu đăng nhập (`401` nếu thiếu/sai).
+- **Đăng nhập Google OAuth 2.0 + RBAC**: xác thực Google ID token trên FastAPI bằng `google-auth`, lưu user kèm `role` (`user`/`ta`/`admin`) vào SQLite (`oj_data/users.db`), cấp session JWT trong cookie `HttpOnly; Secure; SameSite=Lax`. `/api/submit` và xem lịch sử submission yêu cầu đăng nhập (`401` nếu thiếu/sai); endpoint quản lý & `/api/admin/*` yêu cầu role phù hợp (`403` nếu sai).
 - **Community / Discord**: nút "Join Discord" ở topbar + khối Community cuối trang trỏ tới `https://discord.gg/jQzGtQpta` (`target="_blank" rel="noopener noreferrer"`).
 
 Luồng chính:
@@ -65,7 +65,7 @@ full_oj/
     ├── templates/
     │   └── index.html        # UI cũ (Jinja) dùng trực tiếp qua backend
     └── oj_data/              # dữ liệu bài + test + problemsets + users (tạo lúc chạy, gitignored)
-        ├── users.db          # SQLite: hồ sơ người dùng Google (google_sub, email, name, picture, created_at, last_login)
+        ├── users.db          # SQLite: hồ sơ người dùng Google (google_sub, email, name, picture, role, created_at, last_login)
         ├── management_password.txt  # mật khẩu Management tự sinh (hoặc đặt qua MANAGEMENT_PASSWORD)
         ├── problemsets.json  # danh sách problemset (title, date_time, end_time, tags, status, status_updated_at, hash password, problem_ids)
         └── <problem_id>/
@@ -97,7 +97,7 @@ full_oj/
 - **Lint**: `oxlint`.
 - **Syntax highlighting**: `prismjs` (highlight cho C/C++/Python trong editor).
 - **Styling**: CSS thuần (`src/App.css`, `src/index.css`), không dùng UI library.
-- **Kiểu giao diện**: 1 trang (single-page) với 2 tab nội dung: **Gym** (giải đề: danh sách bài + đề + code + submit/kết quả + submissions) và **Management** (được khoá bằng mật khẩu host; sau khi mở khoá mới thêm bài/upload test/ảnh/PDF + quản lý bài/problemset). Có **dark/light theme**, **hiệu ứng tuyết** bật/tắt, **background slideshow** (đổi ảnh mỗi 10s, opacity 0.33) và **pháo hoa** khi pass hết test.
+- **Kiểu giao diện**: 1 trang (single-page) với 2 tab nội dung: **Gym** (giải đề: danh sách bài + đề + code + submit/kết quả + submissions) và **Management / Admin** (chỉ hiện với `role = admin`; gồm 3 sub-tab **Problemsets**, **Problems**, **Users** để quản lý bài/problemset và đổi role người dùng). Có **dark/light theme**, **hiệu ứng tuyết** bật/tắt, **background slideshow** (đổi ảnh mỗi 10s, opacity 0.33) và **pháo hoa** khi pass hết test.
 - **Xác thực & cộng đồng**: topbar có nút **Sign in with Google** (chuyển tới `GET /api/auth/google/login`), trạng thái loading/error, và khi đã đăng nhập hiển thị avatar + tên + nút **Log out**; có nút **Join Discord** trên topbar và khối Community cuối trang (`https://discord.gg/jQzGtQpta`, `target="_blank" rel="noopener noreferrer"`).
 
 ### 3.2. Chạy frontend bằng công cụ gì
@@ -140,7 +140,7 @@ Các script (trong `package.json`):
 ### 3.5. Kiểu dữ liệu (frontend)
 
 Định nghĩa trong `src/types.ts`:
-- `AuthUser { id, email, name, picture, created_at, last_login }`
+- `UserRole = "user" | "ta" | "admin"`, `AuthUser { id, email, name, picture, role, created_at, last_login }`
 - `Language = "cpp" | "c" | "python"`
 - `Verdict = "AC" | "WA" | "TLE" | "RE" | "CE"`
 - `ProblemAsset { name, url }` (dùng cho cả ảnh và PDF)
@@ -173,7 +173,8 @@ Các script (trong `package.json`):
 - `sessionRestored`: chặn ghi cookie trước khi khôi phục xong trạng thái lúc mount (tránh ghi đè cookie bằng state rỗng).
 - `managementToken` / `managementUnlocked` / `mgmtPasswordInput` / `mgmtUnlockMsg` / `mgmtUnlocking`: khoá tab Management bằng mật khẩu host (token lưu `localStorage` key `local-oj-management-token`, kiểm tra lại bằng `GET /api/management/status` lúc mount).
 - `showFireworks`: bật/tắt pháo hoa chúc mừng (tự tắt sau 4.5s bằng `useEffect`).
-- `authUser` / `authLoading` / `authError` / `signingIn`: trạng thái phiên Google (gọi `GET /api/auth/me` lúc mount; xử lý `?auth_error=1` sau callback thất bại).
+- `authUser` / `authLoading` / `authError` / `signingIn`: trạng thái phiên Google (gọi `GET /api/auth/me` lúc mount; xử lý `?auth_error=1` sau callback thất bại). `isAdmin = authUser?.role === "admin"` điều khiển hiển thị tab **Management / Admin**.
+- `adminUsers` / `adminUsersLoading` / `adminUsersMsg`: danh sách người dùng từ `GET /api/admin/users` và thông báo cập nhật role (xử lý `403`).
 - `problems`: danh sách bài (`ProblemSummary[]`).
 - `selectedProblem`: bài đang chọn (`ProblemDetail | null`).
 - `expandedAssets`: map `url -> boolean`, quyết định asset ảnh/PDF nào đang mở preview (bấm "Xem/Ẩn" mới render).
@@ -214,8 +215,9 @@ Các script (trong `package.json`):
 - `handleUploadImagesForSelected(e)` / `handleUploadPdfsForSelected(e)`: gửi `POST /api/problems/{id}/images` hoặc `/pdfs`, refresh chi tiết bài + danh sách.
 - `handleCodeSubmit()`: `POST /api/submit` với `{ problem_id, problemset_id, language, code, time_limit }` (`problemset_id` lấy từ `activeProblemset?.id`, để trống khi làm bài unassigned); hiển thị kết quả, reload **submission theo đúng problemset**, lưu `submission_id`, bật pháo hoa nếu AC toàn bộ test. `fetchSubmissionDetail()` cũng gửi `problemset_id` để chỉ đọc được submission trong scope hiện tại.
 - `handleManagementUnlock()`: `POST /api/management/unlock` với `{ password }`; lưu token trả về vào `localStorage`, verify bằng `GET /api/management/status`, và nạp lại `GET /api/problemsets/manage` với header `X-Management-Token`.
-- `handleManagementLock()` / `mgmtFetch()`: xoá token, đưa tab Management về màn hình nhập mật khẩu; mọi request quản lý đều đi qua `mgmtFetch()` để tự gắn `X-Management-Token` và tự khoá nếu nhận `401`.
-- `handleGoogleSignIn()` / `handleLogout()`: chuyển tới `/api/auth/google/login` hoặc gọi `POST /api/auth/logout`; `handleCodeSubmit()` / `fetchSubmissions()` / `fetchSubmissionDetail()` xử lý `401` bằng banner yêu cầu đăng nhập lại.
+- `handleManagementLock()` / `mgmtFetch()`: xoá token, đưa tab Management về màn hình nhập mật khẩu; mọi request quản lý đều đi qua `mgmtFetch()` để gắn `credentials: "include"` + `X-Management-Token`, tự khoá khi `401` (nếu không phải admin) và hiện banner `403 Forbidden`.
+- `handleGoogleSignIn()` / `handleLogout()`: chuyển tới `/api/auth/google/login` hoặc gọi `POST /api/auth/logout` (đồng thời về tab Gym nếu đang ở Management); `handleCodeSubmit()` / `fetchSubmissions()` / `fetchSubmissionDetail()` xử lý `401` bằng banner yêu cầu đăng nhập lại.
+- `loadAdminUsers()` / `handleChangeUserRole()`: tải `GET /api/admin/users` và gọi `PATCH /api/admin/users/{id}/role` (disabled với chính mình để tránh tự gỡ admin; xử lý `403`).
 
 #### Hiển thị kết quả
 - Banner chúc mừng + pháo hoa khi `overall === "AC"`.
@@ -229,9 +231,10 @@ Các script (trong `package.json`):
 - **Gym** (2 bước):
   1. **Problemsets Lobby**: hiển thị danh sách problemset trước khi vào bài tập (lọc theo tên/tag, status `Not yet / Start / On going / End time`, hiển thị ngày giờ, end time, tags, trạng thái khoá mật khẩu, số bài). Status được backend tính tự động theo lịch; problemset đã `End time` và có mật khẩu luôn hiện 🔒 và bắt nhập lại mật khẩu (dù đã mở trước đó). Nếu có bài tập chưa gán vào problemset nào sẽ có thẻ **"Bài tập khác (chưa thuộc problemset)"** để truy cập ngay.
   2. **Workspace trong Problemset**: thanh breadcrumb phía trên (**Quay lại Problemsets**, thông tin problemset, badge "Đã mở lại sau khi end" nếu vừa nhập lại mật khẩu, nút **Khoá lại** nếu có mật khẩu); cột trái danh sách bài trong problemset; cột phải đề bài (kèm ảnh/PDF dạng bấm "Xem"), sample, Code Place, kết quả, Submissions (problemset cũ hiện bình thường; submission của problemset hiện tại bị ẩn tới khi có AC — xem 4.8).
-- **Management** (2 sub-tab):
+- **Management / Admin** (chỉ hiện khi `authUser.role === "admin"`, 3 sub-tab):
   - **Problemsets**: cột trái form tạo problemset mới (title, id tuỳ chọn, ngày & giờ bắt đầu, end time tuỳ chọn, tags phân cách dấu phẩy, status, password tuỳ chọn, chọn bài tập); cột phải danh sách problemset để chỉnh sửa thông tin, gán/bỏ bài tập, đổi/xoá mật khẩu, hoặc xoá problemset (không xoá bài gốc).
   - **Problems**: cột trái form "Thêm bài mới" (có dropdown gán vào Problemset tuỳ chọn); cột phải "Quản lý bài tập" (chọn bài, chỉnh sửa tiêu đề/đề, upload thêm/thay thế test, thêm ảnh/PDF).
+  - **Users**: bảng danh sách người dùng (`GET /api/admin/users`) kèm dropdown đổi `role` (`user` / `ta` / `admin`) qua `PATCH /api/admin/users/{id}/role`; dropdown của chính admin hiện bị disable để tránh tự gỡ quyền.
 
 ### 3.7. Code Editor Features (spec / hiện trạng)
 
@@ -291,6 +294,7 @@ Các script (trong `package.json`):
 > - `CORS_ORIGINS`: danh sách origin bổ sung (phân cách dấu phẩy); mặc định đã cho phép `http://localhost:5173`, `http://127.0.0.1:5173`, `http://localhost:8000`, `http://127.0.0.1:8000`, `https://khanhhaoj.dev`, `https://www.khanhhaoj.dev`.
 > - `AUTH_COOKIE_SECURE` (`true`/`false`, tuỳ chọn): ép bật/tắt cờ `Secure`; mặc định tự bật trên HTTPS.
 > - `AUTH_COOKIE_NAME` (mặc định `oj_session`): tên cookie session.
+> - `ADMIN_EMAILS`: danh sách email Google **đã xác thực** (phân cách dấu phẩy, không phân biệt hoa/thường) được tự động cấp `role = admin` mỗi lần đăng nhập qua Google OAuth.
 > - `JUDGE_MAX_CONCURRENT` (mặc định `1`, khuyến nghị `1–2`): số submission chấm đồng thời.
 > - `MANAGEMENT_PASSWORD`: mật khẩu tab Management do host đặt. Nếu không đặt, backend tự tạo mật khẩu ngẫu nhiên, lưu tại `~/.local-oj/management_password` (gitignored) và **in ra terminal khi khởi động**.
 > - `CPP_COMPILER` / `C_COMPILER`: chỉ định rõ trình biên dịch C++/C (tuỳ chọn; mặc định tự chọn).
@@ -363,27 +367,38 @@ Khi upload ZIP:
 | `GET /api/auth/google/login?next=/...` | Tạo `state` ngẫu nhiên lưu cookie `oj_oauth_state` (10 phút, HttpOnly/SameSite=Lax), redirect sang Google authorize URL với `client_id`, `redirect_uri=GOOGLE_REDIRECT_URI`, `scope=openid email profile`. |
 | `GET /api/auth/google/callback?code=...&state=...` | So khớp `state` (`hmac.compare_digest`), đổi `code` lấy `id_token` qua `https://oauth2.googleapis.com/token` dùng `GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET`/`GOOGLE_REDIRECT_URI`, verify ID token, upsert user, set cookie session JWT rồi redirect về `FRONTEND_BASE_URL`. Lỗi → redirect `?auth_error=1`. |
 | `POST /api/auth/google/token` | Nhận `{ credential }` (Google ID token từ `@react-oauth/google` nếu dùng), verify cùng cách, set cookie, trả `{ user }`. |
-| `GET /api/auth/me` | `401` nếu chưa đăng nhập / JWT sai hoặc hết hạn; ngược lại trả `{ user }` từ SQLite. |
+| `GET /api/auth/me` | `401` nếu chưa đăng nhập / JWT sai hoặc hết hạn; ngược lại trả `{ user }` từ SQLite, **bao gồm `role`** (`user` \| `ta` \| `admin`). |
 | `POST /api/auth/logout` | Xoá cookie session (`Max-Age=0`), trả `{ ok: true }`. |
+
+#### Admin endpoints (RBAC)
+
+| Endpoint | Mô tả |
+| --- | --- |
+| `GET /api/admin/users` | `Depends(require_admin)` → `403` nếu không phải admin; trả `{ users: [...] }` với `id, email, name, picture, role, created_at, last_login`. |
+| `PATCH /api/admin/users/{user_id}/role` | Body `{ "role": "user" \| "ta" \| "admin" }`. Cập nhật role, trả `{ user }`. Role không hợp lệ → `400`; tự gỡ quyền `admin` của chính mình → `400`; user không tồn tại → `404`; không phải admin → `403`. |
 
 **Xác minh ID token (`_verify_google_id_token`)**: gọi `google.oauth2.id_token.verify_oauth2_token(raw_id_token, google_requests.Request(), audience=GOOGLE_CLIENT_ID)` (kiểm tra chữ ký RSA với Google JWKS, `exp`, `aud`, `iss`), sau đó kiểm tra thêm `iss ∈ {accounts.google.com, https://accounts.google.com}`, `aud == GOOGLE_CLIENT_ID` và `email_verified is True`. Chỉ lưu hồ sơ khi hợp lệ.
 
 **Session cookie**: tên `AUTH_COOKIE_NAME` (mặc định `oj_session`), payload JWT ký HS256 với `JWT_SECRET_KEY`, các cờ `HttpOnly`, `Secure` (tự bật trên HTTPS / `FRONTEND_BASE_URL=https://...` / `AUTH_COOKIE_SECURE=true`), `SameSite=Lax`, `Path=/`, `Max-Age=JWT_EXPIRE_HOURS*3600`.
 
-**Bảng `users` trong `oj_data/users.db`** (SQLite, tự tạo lúc import app): `id`, `google_sub` (UNIQUE), `email`, `email_verified`, `name`, `picture`, `created_at`, `last_login`. Lần đăng nhập đầu tạo bản ghi; các lần sau cập nhật `name`/`picture`/`email` và `last_login`.
+**Bảng `users` trong `oj_data/users.db`** (SQLite, tự tạo lúc import app): `id`, `google_sub` (UNIQUE), `email`, `email_verified`, `name`, `picture`, `role` (`user` mặc định / `ta` / `admin`), `created_at`, `last_login`. `init_users_db()` tự migration DB cũ chưa có cột `role` (`ALTER TABLE ... ADD COLUMN role TEXT NOT NULL DEFAULT 'user'`) và chuẩn hoá giá trị không hợp lệ về `user`. Lần đăng nhập đầu tạo bản ghi; các lần sau cập nhật `name`/`picture`/`email` và `last_login`. Nếu `email` (đã `email_verified`) nằm trong `ADMIN_EMAILS` thì tự động promote `role = 'admin'` (không tự demote nếu email bị xoá khỏi danh sách).
 
-**Dependency bảo vệ**: `get_current_user` (`Depends`) đọc cookie, giải mã JWT, tra user trong DB; thiếu/sai/hết hạn → `401 Unauthorized`. Được gắn vào `POST /api/submit`, `GET /api/problems/{problem_id}/submissions`, `GET /api/problems/{problem_id}/submissions/{submission_id}`. Mỗi submission lưu thêm `user_id`, `user_email` (từ session, không nhận từ client).
+**Dependency bảo vệ & RBAC**:
+- `get_current_user`: đọc cookie, giải mã JWT, tra user trong DB; thiếu/sai/hết hạn → `401 Unauthorized`. Dùng cho `POST /api/submit`, `GET /api/problems/{problem_id}/submissions`, `GET /api/problems/{problem_id}/submissions/{submission_id}`.
+- `require_roles(*allowed_roles)`: factory trả dependency kiểm tra `_normalize_role(user) ∈ allowed_roles`, sai → `403 Forbidden`. Có sẵn `require_admin` (`admin`) và `require_staff` (`ta`, `admin`).
+- `require_admin_or_management`: dùng cho mọi endpoint quản lý — chấp nhận Google session có `role = admin` **hoặc** token `X-Management-Token` hợp lệ (tương thích mật khẩu Management cũ); nếu đã đăng nhập Google nhưng role không phải `admin` → `403` ngay cả khi có `X-Management-Token`.
+- Mỗi submission lưu thêm `user_id`, `user_email` (từ session, không nhận từ client).
 
-**Cách ly dữ liệu submission (user privacy)**: mọi thao tác đọc submission đều lọc theo chủ sở hữu (`_submission_belongs_to_user`: `user_id == user["id"]` hoặc `user_email == user["email"]`). Một user **chỉ thấy submission của chính mình**; nếu gọi thẳng `GET .../submissions/{id}` của user khác (hoặc submission legacy không có `user_id`) → `403 Forbidden`. `review_lock_state` và `current_scope_has_ac` cũng chỉ tính trên submission của đúng user hiện tại. Xem mục 4.8.
+**Cách ly dữ liệu submission (user privacy)**: với `role = "user"`, mọi thao tác đọc submission đều lọc theo chủ sở hữu (`_submission_belongs_to_user`: `user_id == user["id"]` hoặc `user_email == user["email"]`); submission legacy không có `user_id`/email khớp bị ẩn. Gọi thẳng `GET .../submissions/{id}` của user khác → `403 Forbidden`. `review_lock_state` và `current_scope_has_ac` cũng chỉ tính trên submission của đúng user hiện tại. **`admin` và `ta`** được xem mọi submission (kể cả legacy) và không bị khoá AC theo scope; `ta` không có quyền quản lý bài/problemset/user. Xem mục 4.8.
 
 #### `POST /api/management/unlock` (JSON)
 - Body `{ password }`. Xác thực mật khẩu quản lý của host (`MANAGEMENT_PASSWORD` hoặc file `management_password.txt`); sai trả `403`, đúng trả `{ ok: true, token }`.
 - Token được gửi qua header **`X-Management-Token`** cho mọi endpoint quản lý; hết hạn sau 7 ngày không hoạt động (mỗi request hợp lệ gia hạn).
 
 #### `GET /api/management/status`
-- Kiểm tra token trong `X-Management-Token`, trả `{ unlocked: boolean }` để frontend khôi phục trạng thái mở khoá sau khi reload.
+- Kiểm tra token trong `X-Management-Token` **hoặc** Google session `role = admin`, trả `{ unlocked: boolean, admin: boolean }`.
 
-> **Tất cả endpoint thay đổi dữ liệu bên dưới đều yêu cầu `X-Management-Token` hợp lệ (thiếu/sai → `401`)**:
+> **Tất cả endpoint thay đổi dữ liệu bên dưới đều yêu cầu `Depends(require_admin_or_management)`** (Google session `admin` hoặc `X-Management-Token` hợp lệ; user/ta đã đăng nhập → `403`, thiếu cả hai → `401`):
 > `POST/PUT/DELETE /api/problemsets*`, `GET /api/problemsets/manage`, `POST /api/problems`, `POST /api/problems/bulk-import`, `POST /api/problems/{id}/tests`, `PUT /api/problems/{id}`, `POST /api/problems/{id}/images`, `POST /api/problems/{id}/pdfs`.
 > Các endpoint đọc công khai (`GET /api/problems`, `GET /api/problems/{id}`, `GET /api/problemsets`, `GET /api/problems/{id}/assets/...`) **không** cần token. Tuy nhiên `POST /api/submit` và các endpoint submission (`GET /api/problems/{id}/submissions*`) yêu cầu **đăng nhập Google** (cookie session JWT); thiếu/sai → `401`.
 
@@ -584,14 +599,14 @@ Khoá mật khẩu sau khi end:
 | Problemset **khác** (cũ) — cùng bài được dùng lại | Luôn hiện bình thường, kể cả chi tiết/code |
 | Problemset **hiện tại** | Ẩn cho tới khi user nộp đạt **AC ít nhất 1 lần** cho bài đó trong problemset hiện tại |
 | Chế độ **unassigned** | Hiện bình thường, không bị khoá |
-| Submission của **user khác** hoặc **legacy không có `user_id`** | Luôn ẩn (list lọc bỏ; đọc chi tiết trả `403`) |
+| Submission của **user khác** hoặc **legacy không có `user_id`** | Luôn ẩn với `role = user` (list lọc bỏ; đọc chi tiết trả `403`); **`admin` / `ta` xem được tất cả** |
 
 - Backend:
   - `load_submissions(..., user_id, user_email)` / `load_all_submissions(..., user_id, user_email)` lọc bằng `_submission_belongs_to_user` (`user_id` khớp, hoặc fallback `user_email`); legacy không có chủ sở hữu bị loại.
   - `current_scope_has_ac(problem_id, problemset_id, user_id, user_email)` kiểm tra có submission `overall == "AC"` **của đúng user** trong scope hiện tại.
   - `review_lock_state(problem_id, all_subs)` nhận `all_subs` đã lọc theo user → AC của người khác không mở khoá ôn tập cho user này.
   - `list_submissions()` trả `submissions` (cũ + current nếu đã mở), `current_unlocked`, `hidden_current_count`, `review_*` — tất cả ở phạm vi user hiện tại.
-  - `get_submission()` kiểm tra ownership trước: khác user / legacy → **403**; còn submission của scope hiện tại chưa có AC của chính user → **404** (chặn bypass qua API chi tiết).
+  - `get_submission()` kiểm tra ownership trước: khác user / legacy → **403** (miễn trừ `admin`/`ta`); còn submission của scope hiện tại chưa có AC của chính user → **404** (chặn bypass qua API chi tiết, miễn trừ `admin`/`ta`).
 - Frontend: `fetchSubmissions()` nạp 3 giá trị trên; khối Submissions hiện dòng 🔒 "Submission của problemset hiện tại ({count}) sẽ hiện sau khi bạn nộp AC 1 lần. Các problemset cũ vẫn xem bình thường." Sau khi `handleCodeSubmit()` nhận `overall === "AC"`, hàm reload submissions → current hiện ra (cả các lần WA trước đó).
 - Tính AC theo **từng bài trong từng problemset**: AC ở bài A/set X không mở submission của bài B/set X, và AC ở set Y không mở submission của set X.
 - Ngoài ra, khối Submissions có nút **"Ẩn danh sách"/"Hiện danh sách"** để thu gọn/mở toàn bộ nội dung (độc lập với cơ chế khoá ở trên và với nút "Xem code" từng item); trạng thái này nằm trong cookie `local-oj-session` (`submissionsVisible`) nên reload vẫn giữ nguyên (xem mục (20)).
@@ -603,9 +618,11 @@ Khoá mật khẩu sau khi end:
 - `JUDGE_MAX_CONCURRENT` mặc định `1` (an toàn cho CPU đời cũ như Intel Core i7-7xxx); có thể đặt `2` nếu máy đủ mạnh. Các submission vượt giới hạn sẽ **xếp hàng chờ** thay vì chạy đồng loạt; chờ quá 300 giây trả `503`.
 - Semanticaphore được tạo theo event loop hiện tại (`_get_judge_semaphore()`) để tránh lỗi khi reload/restart uvicorn.
 
-#### Khoá Management (chỉ host thêm/sửa bài và problemset)
-- Frontend: vào tab **Management** sẽ thấy màn hình khoá 🔒 yêu cầu mật khẩu. Sau khi nhập đúng, token lưu ở `localStorage` (`local-oj-management-token`); có nút **"Khoá lại"** trên thanh sub-tab. Token hết hạn/backend restart → tự trả về màn hình nhập mật khẩu.
-- Backend: hàm `require_management` (FastAPI `Depends`) kiểm tra header `X-Management-Token` trong `MANAGEMENT_TOKENS` (lưu memory, TTL 7 ngày).
+#### Khoá Management / Admin (RBAC + tương thích mật khẩu host)
+- **Cách mới (RBAC)**: tab **Management / Admin** chỉ hiển thị khi user Google có `role = admin` (email trong `ADMIN_EMAILS`), **không cần nhập mật khẩu Management**. Backend dùng `require_admin` cho `/api/admin/*` và `require_admin_or_management` cho mọi endpoint quản lý bài/problemset.
+- **Cách cũ (vẫn giữ tương thích)**: nếu chưa đăng nhập Google admin, có thể mở khoá bằng mật khẩu host → token `X-Management-Token` (lưu `localStorage`, TTL 7 ngày). Tuy nhiên **user đã đăng nhập Google mà không phải admin luôn nhận `403`** kể cả khi có token này.
+- Backend: `require_management` kiểm tra `X-Management-Token` trong `MANAGEMENT_TOKENS`; `require_admin_or_management` ưu tiên Google session `admin`, fallback sang `require_management`.
+- Vai trò: `user` (mặc định, chỉ submission của mình) · `ta` (xem mọi submission, không quản lý) · `admin` (toàn quyền quản lý bài/problemset/users). Role đổi qua `PATCH /api/admin/users/{id}/role` hoặc tự promote từ `ADMIN_EMAILS` khi đăng nhập; không thể tự gỡ `admin` của chính mình.
 - Mật khẩu: ưu tiên biến môi trường `MANAGEMENT_PASSWORD`; nếu không có thì tự sinh lần đầu, ghi vào `local-oj/oj_data/management_password.txt` (quyền `0600`, gitignored) và in ra log khi khởi động. Muốn đổi mật khẩu: đặt `MANAGEMENT_PASSWORD` rồi restart (token cũ tự vô hiệu).
 - **Vì sao phải nhập mật khẩu Management?** Đây là yêu cầu bảo vệ: chỉ host mới được thêm/sửa bài, upload test/ảnh/PDF và chỉnh problemset; học sinh chỉ dùng tab Gym (đọc đề, submit, xem lịch sử). Mật khẩu `Y8ZGDuF04_VG` đã được tự sinh lần đầu khi import `app.py` và lưu tại `local-oj/oj_data/management_password.txt`. Nếu muốn dùng mật khẩu dễ nhớ: `MANAGEMENT_PASSWORD=my-secret ./run.sh`, hoặc xoá file `management_password.txt` rồi restart để tạo mật khẩu mới (được in ra terminal).
 - **Lỗi `405 Method Not Allowed` khi đăng nhập Management**: không phải sai mật khẩu — process uvicorn **cũ** vẫn còn chạy trên cổng 8000 (chưa có `POST /api/management/unlock`, nên FastAPI trả `405`/`404` từ route fallback). Cách xử lý: dừng process cũ (`Ctrl+C` hoặc `kill <PID>` từ `lsof -i :8000`) rồi chạy lại `./run.sh`. Từ bản fix này, UI hiển thị riêng thông báo "Backend chưa được khởi động lại (405/404)" thay vì báo "Sai mật khẩu", và `run.sh` cảnh báo sớm nếu cổng 8000 đã có process.
@@ -638,8 +655,10 @@ Khoá mật khẩu sau khi end:
    JWT_SECRET_KEY=<chuỗi ngẫu nhiên >= 48 ký tự>
    FRONTEND_BASE_URL=https://khanhhaoj.dev
    CORS_ORIGINS=https://khanhhaoj.dev,http://localhost:5173,http://localhost:8000
+   ADMIN_EMAILS=your-email@gmail.com
    ```
    Sinh secret: `python3 -c "import secrets; print(secrets.token_urlsafe(48))"`.
+   `ADMIN_EMAILS` là email Google đã xác thực của host (phân cách dấu phẩy nếu nhiều admin); khi đăng nhập lần đầu sẽ tự động được cấp `role = admin` và thấy tab **Management / Admin**.
 5. Cài dependency mới vào venv/service đang chạy backend:
    ```bash
    cd /home/khanhserver/khanhha_full_oj/local-oj
@@ -647,7 +666,7 @@ Khoá mật khẩu sau khi end:
    ```
    (Nếu chạy Docker: `docker compose build local-oj && docker compose up -d local-oj`; compose tự truyền biến từ `.env` sang container.)
 6. Deploy & restart: `git pull` + `sudo systemctl restart local-oj` (workflow `.github/workflows/deploy.yml` **không** ghi đè `.env` hay `local-oj/oj_data/`). Nếu service dùng `./run.sh`, script tự `source .env` và tự cài `requirements.txt`.
-7. Kiểm tra: mở `https://khanhhaoj.dev` → bấm **Sign in with Google** → sau khi redirect về, topbar hiện tên/avatar; `GET /api/auth/me` trả `{ user }`; `POST /api/submit` hoạt động; `POST /api/auth/logout` xoá cookie.
+7. Kiểm tra: mở `https://khanhhaoj.dev` → bấm **Sign in with Google** → sau khi redirect về, topbar hiện tên/avatar (và badge `admin` nếu email nằm trong `ADMIN_EMAILS`); `GET /api/auth/me` trả `{ user }` kèm `role`; tab **Management / Admin → Users** hiện danh sách user; `POST /api/submit` hoạt động; `POST /api/auth/logout` xoá cookie.
 
 ---
 
@@ -664,6 +683,7 @@ Khoá mật khẩu sau khi end:
 - **macOS + `<bits/stdc++.h>`**: tự động xử lý (xem mục 4.10). Nếu vẫn `CE`, kiểm tra dòng `[Local OJ] C++ compiler:` trong terminal và thử `CPP_COMPILER=/opt/homebrew/bin/g++-16 ./run.sh`.
 - **Cookie phiên**: `local-oj-session` chỉ lưu trạng thái UI + token mở khoá ở phía browser (7 ngày, `SameSite=Lax`); token vẫn nằm trong memory backend nên restart backend phải nhập lại mật khẩu. Problemset đã end tự động vô hiệu token cũ dù cookie còn.
 - **Cookie đăng nhập Google**: `oj_session` (JWT, `HttpOnly; Secure; SameSite=Lax`, mặc định 7 ngày) khác với `local-oj-session` (chỉ trạng thái UI). Đăng nhập là bắt buộc để nộp bài/xem submissions; JWT ký bằng `JWT_SECRET_KEY` nên **không đổi secret khi đang có người dùng đăng nhập** (sẽ làm hết hạn tất cả session).
+- **RBAC & `ADMIN_EMAILS`**: role được lưu trong `users.db` (`user`/`ta`/`admin`); email trong `ADMIN_EMAILS` được tự promote lên `admin` mỗi lần đăng nhập Google (không tự demote nếu xoá khỏi `.env`, phải đổi bằng tab **Users** hoặc `PATCH /api/admin/users/{id}/role`). Admin không thể tự gỡ quyền admin của chính mình. Mật khẩu Management (`X-Management-Token`) vẫn hoạt động cho API/client cũ, nhưng user đã đăng nhập Google mà không phải `admin` thì bị `403` ngay cả khi có token này.
 - **CI/CD & dữ liệu server**: `.github/workflows/deploy.yml` chỉ `git pull` + `sudo systemctl restart local-oj`; `.env`, `local-oj/oj_data/users.db`, bài/test/submissions đều nằm ngoài git (gitignored) nên không bị ghi đè khi deploy. Luôn cài `requirements.txt` mới trước/sau khi restart nếu chạy trực tiếp bằng systemd.
 - **HTTPS bắt buộc trên production**: `FRONTEND_BASE_URL=https://khanhhaoj.dev` → cookie tự bật `Secure`. Với dev HTTP cục bộ, cookie không được gắn `Secure` để browser vẫn lưu được; có thể ép bằng `AUTH_COOKIE_SECURE=true/false`.
 
@@ -984,7 +1004,7 @@ Hai yêu cầu: (1) nút tham gia Discord `https://discord.gg/jQzGtQpta`, (2) đ
 - **Backend `local-oj/app.py`**:
   - Thêm `google-auth`, `PyJWT`, `requests` vào `requirements.txt`; mọi secret đọc từ env (`.env`): `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`, `JWT_SECRET_KEY` (+ `JWT_EXPIRE_HOURS`, `FRONTEND_BASE_URL`, `CORS_ORIGINS`, `AUTH_COOKIE_SECURE`, `AUTH_COOKIE_NAME`). Không hardcode.
   - CORS mở rộng: localhost:5173/8000 + `https://khanhhaoj.dev` + `FRONTEND_BASE_URL` + `CORS_ORIGINS`, `allow_credentials=True`.
-  - SQLite `oj_data/users.db` (bảng `users` với `google_sub UNIQUE`, `email`, `email_verified`, `name`, `picture`, `created_at`, `last_login`): tạo user lần đầu, cập nhật `last_login` các lần sau.
+  - SQLite `oj_data/users.db` (bảng `users` với `google_sub UNIQUE`, `email`, `email_verified`, `name`, `picture`, `role`, `created_at`, `last_login`): tạo user lần đầu, cập nhật `last_login` các lần sau.
   - `_verify_google_id_token()` gọi `id_token.verify_oauth2_token(..., audience=GOOGLE_CLIENT_ID)` + kiểm tra `iss`, `aud`, `email_verified == True`.
   - Flow chính: `GET /api/auth/google/login` (state cookie chống CSRF) → `GET /api/auth/google/callback` (đổi code qua Google token endpoint, verify ID token, upsert user, set cookie JWT, redirect về `FRONTEND_BASE_URL`). Ngoài ra hỗ trợ `POST /api/auth/google/token` cho `@react-oauth/google`, `GET /api/auth/me`, `POST /api/auth/logout`.
   - Cookie `oj_session`: JWT HS256, `HttpOnly`, `Secure` (tự bật trên HTTPS/production), `SameSite=Lax`, hạn `JWT_EXPIRE_HOURS`.
@@ -1005,6 +1025,22 @@ Vấn đề: `list_submissions` và `get_submission` đã yêu cầu `get_curren
   - `get_submission()` đọc JSON xong kiểm tra ownership → **403 Forbidden** nếu thuộc user khác hoặc legacy; vẫn giữ **404** nếu scope hiện tại chưa có AC của chính user.
 - **`PROJECT_GUIDE.md`**: cập nhật mục 3.5/4.5/4.8/5 và ghi chú cách ly ở mục 24/25.
 - **Kiểm tra**: `python3 -m py_compile local-oj/app.py` pass; test uvicorn với `DATA_DIR` tạm và 3 user A/B/C: A chỉ thấy 3 submission của mình (review_ac_count=2), B chỉ thấy của B (7), C với 6 AC cũ thì `review_locked=True` trong khi A/B không bị ảnh hưởng; A đọc chi tiết của B / legacy → `403`, chủ sở hữu đọc được `200`; scope AC (`current_unlocked`) cũng tách riêng A (`False`) vs B (`True`). Dữ liệu thật trong `local-oj/oj_data/` không bị đụng.
+
+### 26) Role-Based Access Control (RBAC) cho user
+
+Yêu cầu: phân quyền `user` / `ta` / `admin`, tự promote admin từ `.env`, bảo vệ endpoint quản lý và thêm màn hình quản lý user trên frontend.
+
+- **DB & bootstrap (`local-oj/oj_data/users.db`, `.env`, `.env.example`, `docker-compose.yml`)**:
+  - Thêm cột `role TEXT NOT NULL DEFAULT 'user'` vào bảng `users`; `init_users_db()` tự migration DB cũ (bảng chưa có `role`) và chuẩn hoá giá trị lạ về `user`.
+  - Đọc `ADMIN_EMAILS` (comma-separated, case-insensitive) từ env. `upsert_google_user()` tự đặt `role='admin'` khi `email_verified` là True và email nằm trong `ADMIN_EMAILS` (không tự demote).
+- **Backend `local-oj/app.py`**:
+  - `_public_user()` / `GET /api/auth/me` trả `role`.
+  - `require_roles(*allowed_roles)` → dependency kiểm tra role (sai → `403`); `require_admin`, `require_staff` (`ta`/`admin`); `require_admin_or_management` cho phép Google session `admin` **hoặc** `X-Management-Token`, còn user đã đăng nhập mà không phải admin → `403` (tương thích mật khẩu Management cũ, xem 4.9).
+  - Gắn `Depends(require_admin_or_management)` vào toàn bộ 10 endpoint quản lý (`GET /api/problemsets/manage`, `POST/PUT/DELETE /api/problemsets*`, `POST /api/problems`, `/bulk-import`, `POST .../tests`, `PUT /api/problems/{id}`, `POST .../images`, `.../pdfs`); `/api/management/status` trả thêm `admin`.
+  - `GET /api/admin/users` và `PATCH /api/admin/users/{user_id}/role` (`require_admin`, chặn tự gỡ `admin` của chính mình → `400`).
+  - Submission isolation (mục 25) có ngoại lệ có kiểm soát: `admin`/`ta` xem được mọi submission kể cả legacy và không bị khoá scope AC; `ta` không có quyền quản lý.
+- **Frontend `local-oj-ui`**: `UserRole` + `AuthUser.role`; tab **Management / Admin** chỉ hiện khi `authUser.role === "admin"`, không cần nhập mật khẩu; sub-tab **Users** với bảng user + dropdown đổi role (`PATCH`); `mgmtFetch` gửi `credentials: "include"` và xử lý `403` bằng banner; disable dropdown của chính admin; badge role trên topbar; i18n VI/EN/繁中 + CSS.
+- **Kiểm tra**: `python3 -m py_compile local-oj/app.py`, `npm --prefix local-oj-ui run build`, `npm --prefix local-oj-ui run lint` đều pass (0 warning); test uvicorn với `DATA_DIR` tạm, `ADMIN_EMAILS=ADMIN@Example.com,...`: migration DB cũ → `role='user'`, auto-promote admin (không phân biệt hoa/thường, chỉ khi verified email), `/api/auth/me` có `role`, user thường `403` trên mọi endpoint quản lý & `/api/admin/*` (kể cả có management token), admin `200` và promote/demote được user khác nhưng tự demote → `400`, `ta` xem được mọi submission nhưng `403` khi quản lý, token Management legacy vẫn hoạt động khi không có Google session. Dữ liệu thật trong `local-oj/oj_data/` không bị đụng.
 
 ### problem_meet
 

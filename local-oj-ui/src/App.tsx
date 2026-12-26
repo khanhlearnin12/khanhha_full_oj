@@ -8,6 +8,7 @@ import Snow from "./Snow";
 import type {
   AuthUser,
   BulkImportResponse,
+  UserRole,
   Language,
   ProblemDetail,
   ProblemSummary,
@@ -139,7 +140,7 @@ if __name__ == "__main__":
 
 type Theme = "light" | "dark";
 type ViewMode = "gym" | "management";
-type MgmtTab = "problemsets" | "problems";
+type MgmtTab = "problemsets" | "problems" | "users";
 
 function getInitialTheme(): Theme {
   const saved = localStorage.getItem("local-oj-theme");
@@ -200,12 +201,15 @@ export default function App() {
     window.location.assign("/api/auth/google/login");
   };
 
+  const isAdmin = authUser?.role === "admin";
+
   const handleLogout = async () => {
     setAuthError(null);
     try {
       await fetch("/api/auth/logout", { method: "POST", credentials: "include" });
     } finally {
       setAuthUser(null);
+      if (view === "management") setView("gym");
     }
   };
 
@@ -230,6 +234,7 @@ export default function App() {
     try {
       const res = await fetch("/api/management/unlock", {
         method: "POST",
+        credentials: "include",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ password: mgmtPasswordInput }),
       });
@@ -270,10 +275,71 @@ export default function App() {
 
   const mgmtFetch = async (input: string, init: RequestInit = {}): Promise<Response> => {
     const extraHeaders = (init.headers || {}) as Record<string, string>;
-    const res = await fetch(input, { ...init, headers: authHeaders(extraHeaders) });
-    if (res.status === 401) handleManagementLock();
+    const res = await fetch(input, { ...init, credentials: "include", headers: authHeaders(extraHeaders) });
+    if (res.status === 401 && !isAdmin) handleManagementLock();
+    if (res.status === 403) setAuthError(t(locale, "forbidden"));
     return res;
   };
+
+  // Admin users & roles
+  const [adminUsers, setAdminUsers] = useState<AuthUser[]>([]);
+  const [adminUsersLoading, setAdminUsersLoading] = useState<boolean>(false);
+  const [adminUsersMsg, setAdminUsersMsg] = useState<{ text: string; isError: boolean } | null>(null);
+
+  const loadAdminUsers = async () => {
+    setAdminUsersLoading(true);
+    try {
+      const res = await mgmtFetch("/api/admin/users");
+      if (res.status === 403) {
+        setAdminUsersMsg({ text: t(locale, "forbidden"), isError: true });
+        return;
+      }
+      if (!res.ok) {
+        setAdminUsersMsg({ text: t(locale, "adminUsersProblem"), isError: true });
+        return;
+      }
+      const data = await res.json();
+      setAdminUsers(data.users || []);
+      setAdminUsersMsg(null);
+    } catch {
+      setAdminUsersMsg({ text: t(locale, "adminUsersProblem"), isError: true });
+    } finally {
+      setAdminUsersLoading(false);
+    }
+  };
+
+  const handleChangeUserRole = async (target: AuthUser, role: UserRole) => {
+    if (role === target.role) return;
+    setAdminUsersMsg(null);
+    try {
+      const res = await mgmtFetch(`/api/admin/users/${target.id}/role`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ role }),
+      });
+      if (res.status === 403) {
+        setAdminUsersMsg({ text: t(locale, "forbidden"), isError: true });
+        return;
+      }
+      const data = await res.json();
+      if (!res.ok) {
+        setAdminUsersMsg({ text: data.detail || t(locale, "adminUsersProblem"), isError: true });
+        return;
+      }
+      setAdminUsers((list) => list.map((u) => (u.id === target.id ? data.user : u)));
+      if (target.id === authUser?.id && data.user?.role !== "admin") setAuthUser(data.user);
+      setAdminUsersMsg({ text: t(locale, "adminUsersUpdated", { email: target.email, role }), isError: false });
+    } catch {
+      setAdminUsersMsg({ text: t(locale, "adminUsersProblem"), isError: true });
+    }
+  };
+
+  useEffect(() => {
+    if (isAdmin && view === "management" && mgmtTab === "users") {
+      void Promise.resolve().then(() => loadAdminUsers());
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isAdmin, view, mgmtTab]);
 
   const [problemsets, setProblemsets] = useState<ProblemsetSummary[]>([]);
   const [manageProblemsets, setManageProblemsets] = useState<ProblemsetSummary[]>([]);
@@ -1268,6 +1334,9 @@ export default function App() {
                   <img src={authUser.picture} alt={authUser.name} className="auth-avatar" referrerPolicy="no-referrer" />
                 )}
                 <span className="auth-name" title={authUser.email}>{authUser.name}</span>
+                {authUser.role !== "user" && (
+                  <span className="auth-role-badge">{authUser.role}</span>
+                )}
                 <button
                   type="button"
                   className="auth-logout-btn"
@@ -1345,14 +1414,16 @@ export default function App() {
             Gym
             <span>{t(locale, "navGymHint")}</span>
           </button>
-          <button
-            type="button"
-            className={`nav-tab ${view === "management" ? "active" : ""}`}
-            onClick={() => setView("management")}
-          >
-            Management
-            <span>{t(locale, "navManagementHint")}</span>
-          </button>
+          {isAdmin && (
+            <button
+              type="button"
+              className={`nav-tab ${view === "management" ? "active" : ""}`}
+              onClick={() => setView("management")}
+            >
+              Management / Admin
+              <span>{t(locale, "navManagementHint")}</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -1886,7 +1957,7 @@ export default function App() {
             </section>
           </>
           )
-        ) : !managementUnlocked ? (
+        ) : !managementUnlocked && !isAdmin ? (
           <section className="panel mgmt-lock-panel">
             <div className="mgmt-lock-card">
               <div className="mgmt-lock-icon" aria-hidden="true">🔒</div>
@@ -1945,9 +2016,78 @@ export default function App() {
                 {t(locale, "mgmtTabProblems")}
                 <span className="badge">{problems.length}</span>
               </button>
+              {isAdmin && (
+                <button
+                  type="button"
+                  className={`mgmt-subtab ${mgmtTab === "users" ? "active" : ""}`}
+                  onClick={() => setMgmtTab("users")}
+                >
+                  {t(locale, "adminTabUsers")}
+                  <span className="badge">{adminUsers.length}</span>
+                </button>
+              )}
             </div>
 
-            {mgmtTab === "problemsets" ? (
+            {mgmtTab === "users" ? (
+              <section className="panel admin-users-panel">
+                <div className="ps-lobby-head">
+                  <div>
+                    <p className="eyebrow">Admin · RBAC</p>
+                    <h2>{t(locale, "adminUsersTitle")}</h2>
+                    <p className="muted">{t(locale, "adminUsersDesc")}</p>
+                  </div>
+                  <button type="button" onClick={() => void loadAdminUsers()} disabled={adminUsersLoading}>
+                    {t(locale, "adminUsersRefresh")}
+                  </button>
+                </div>
+                {adminUsersLoading && <p className="muted">{t(locale, "adminUsersLoading")}</p>}
+                {adminUsersMsg && (
+                  <p className={adminUsersMsg.isError ? "WA" : "AC"}>{adminUsersMsg.text}</p>
+                )}
+                {!adminUsersLoading && adminUsers.length === 0 ? (
+                  <p className="muted">{t(locale, "adminUsersEmpty")}</p>
+                ) : (
+                  <div className="admin-users-table-wrap">
+                    <table className="admin-users-table">
+                      <thead>
+                        <tr>
+                          <th>#</th>
+                          <th>{t(locale, "adminTabUsers")}</th>
+                          <th>Email</th>
+                          <th>Role</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {adminUsers.map((u) => (
+                          <tr key={u.id}>
+                            <td>{u.id}</td>
+                            <td className="admin-user-cell">
+                              {u.picture && (
+                                <img src={u.picture} alt={u.name} className="auth-avatar" referrerPolicy="no-referrer" />
+                              )}
+                              <span>{u.name || u.email}</span>
+                            </td>
+                            <td>{u.email}</td>
+                            <td>
+                              <select
+                                className="ps-filter-select"
+                                value={u.role}
+                                disabled={u.id === authUser?.id}
+                                onChange={(e) => void handleChangeUserRole(u, e.target.value as UserRole)}
+                              >
+                                <option value="user">{t(locale, "roleUser")}</option>
+                                <option value="ta">{t(locale, "roleTa")}</option>
+                                <option value="admin">{t(locale, "roleAdmin")}</option>
+                              </select>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </section>
+            ) : mgmtTab === "problemsets" ? (
               <>
                 <section className="panel">
                   <p className="eyebrow">Management · Problemsets</p>

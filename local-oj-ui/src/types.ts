@@ -1,8 +1,11 @@
+export type UserRole = "user" | "ta" | "admin";
+
 export interface AuthUser {
   id: number;
   email: string;
   name: string;
   picture: string;
+  role: UserRole;
   created_at: string;
   last_login: string;
 }

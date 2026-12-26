@@ -45,6 +45,10 @@ JWT_EXPIRE_HOURS = max(1, int(os.getenv("JWT_EXPIRE_HOURS", "168") or "168"))  #
 AUTH_COOKIE_NAME = os.getenv("AUTH_COOKIE_NAME", "oj_session").strip() or "oj_session"
 AUTH_COOKIE_SECURE = os.getenv("AUTH_COOKIE_SECURE", "").strip().lower() in {"1", "true", "yes"}
 FRONTEND_BASE_URL = os.getenv("FRONTEND_BASE_URL", "http://localhost:5173").strip().rstrip("/")
+# Comma-separated verified Google emails auto-promoted to admin on login (case-insensitive).
+ADMIN_EMAILS = {e.strip().lower() for e in os.getenv("ADMIN_EMAILS", "").split(",") if e.strip()}
+ALLOWED_ROLES = {"user", "ta", "admin"}
+
 # Comma-separated extra origins, e.g. "https://khanhhaoj.dev,https://www.khanhhaoj.dev"
 EXTRA_CORS_ORIGINS = [o.strip().rstrip("/") for o in os.getenv("CORS_ORIGINS", "").split(",") if o.strip()]
 
@@ -100,10 +104,18 @@ def init_users_db() -> None:
                     email_verified INTEGER NOT NULL DEFAULT 0,
                     name TEXT NOT NULL DEFAULT '',
                     picture TEXT NOT NULL DEFAULT '',
+                    role TEXT NOT NULL DEFAULT 'user',
                     created_at TEXT NOT NULL,
                     last_login TEXT NOT NULL
                 )
                 """
+            )
+            # Migration an toàn cho DB cũ chưa có cột role
+            cols = {row["name"] for row in conn.execute("PRAGMA table_info(users)").fetchall()}
+            if "role" not in cols:
+                conn.execute("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'")
+            conn.execute(
+                "UPDATE users SET role = 'user' WHERE role IS NULL OR role NOT IN ('user', 'ta', 'admin')"
             )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_users_email ON users(email)")
             conn.commit()
@@ -115,30 +127,43 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _normalize_role(u: dict) -> str:
+    role = str(u.get("role") or "user").strip().lower()
+    return role if role in ALLOWED_ROLES else "user"
+
+
+def _is_admin_email(email: str, email_verified: bool) -> bool:
+    return bool(email_verified) and str(email or "").strip().lower() in ADMIN_EMAILS
+
+
 def upsert_google_user(*, google_sub: str, email: str, email_verified: bool, name: str, picture: str) -> dict:
     now = _now_iso()
+    promoted = _is_admin_email(email, email_verified)
     with _USERS_DB_LOCK:
         conn = _db_connect()
         try:
             row = conn.execute("SELECT * FROM users WHERE google_sub = ?", (google_sub,)).fetchone()
             if row is None:
+                role = "admin" if promoted else "user"
                 cur = conn.execute(
                     """
-                    INSERT INTO users (google_sub, email, email_verified, name, picture, created_at, last_login)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO users (google_sub, email, email_verified, name, picture, role, created_at, last_login)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (google_sub, email, 1 if email_verified else 0, name, picture, now, now),
+                    (google_sub, email, 1 if email_verified else 0, name, picture, role, now, now),
                 )
                 conn.commit()
                 user_id = int(cur.lastrowid)
             else:
+                # Tự promote khi verified email nằm trong ADMIN_EMAILS; không tự demote.
+                role = "admin" if promoted else _normalize_role(dict(row))
                 conn.execute(
                     """
                     UPDATE users
-                    SET email = ?, email_verified = ?, name = ?, picture = ?, last_login = ?
+                    SET email = ?, email_verified = ?, name = ?, picture = ?, role = ?, last_login = ?
                     WHERE google_sub = ?
                     """,
-                    (email, 1 if email_verified else 0, name, picture, now, google_sub),
+                    (email, 1 if email_verified else 0, name, picture, role, now, google_sub),
                 )
                 conn.commit()
                 user_id = int(row["id"])
@@ -159,12 +184,37 @@ def get_user_by_id(user_id: int) -> Optional[dict]:
             conn.close()
 
 
+def list_users() -> list[dict]:
+    with _USERS_DB_LOCK:
+        conn = _db_connect()
+        try:
+            rows = conn.execute("SELECT * FROM users ORDER BY id ASC").fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+
+def set_user_role(user_id: int, role: str) -> Optional[dict]:
+    with _USERS_DB_LOCK:
+        conn = _db_connect()
+        try:
+            cur = conn.execute("UPDATE users SET role = ? WHERE id = ?", (role, user_id))
+            conn.commit()
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+            return dict(row) if row else None
+        finally:
+            conn.close()
+
+
 def _public_user(u: dict) -> dict:
     return {
         "id": u.get("id"),
         "email": u.get("email", ""),
         "name": u.get("name", ""),
         "picture": u.get("picture", ""),
+        "role": _normalize_role(u),
         "created_at": u.get("created_at", ""),
         "last_login": u.get("last_login", ""),
     }
@@ -265,6 +315,46 @@ def get_optional_user(request: Request) -> Optional[dict]:
         return get_user_by_id(int(sub))
     except Exception:
         return None
+
+
+def require_roles(*allowed_roles: str):
+    """FastAPI dependency: yêu cầu đăng nhập + role nằm trong allowed_roles (403 nếu sai)."""
+    allowed = set(allowed_roles)
+
+    def _check(user: dict = Depends(get_current_user)) -> dict:
+        if _normalize_role(user) not in allowed:
+            raise HTTPException(status_code=403, detail="Bạn không có quyền thực hiện thao tác này.")
+        return user
+
+    return _check
+
+
+def require_admin(user: dict = Depends(require_roles("admin"))) -> dict:
+    """Chỉ admin (đăng nhập Google, role = admin)."""
+    return user
+
+
+def require_staff(user: dict = Depends(require_roles("ta", "admin"))) -> dict:
+    """ta hoặc admin: được xem mọi submission."""
+    return user
+
+
+def require_admin_or_management(
+    request: Request,
+    x_management_token: Optional[str] = Header(default=None),
+) -> dict:
+    """Cho phép admin (Google session) hoặc token mật khẩu Management (legacy).
+
+    Nếu đã có Google session mà role không phải admin thì từ chối 403 ngay cả khi
+    có X-Management-Token, để tránh user thường lạm dụng token Management cũ.
+    """
+    user = get_optional_user(request)
+    if user is not None:
+        if _normalize_role(user) != "admin":
+            raise HTTPException(status_code=403, detail="Bạn không có quyền quản lý (cần role admin).")
+        return user
+    require_management(x_management_token)
+    return {"id": 0, "email": "", "name": "", "role": "admin"}
 
 
 init_users_db()
@@ -421,6 +511,28 @@ async def auth_logout(request: Request):
     response = JSONResponse({"ok": True})
     _clear_session_cookie(response, request)
     return response
+
+
+class RoleUpdate(BaseModel):
+    role: str
+
+
+@app.get("/api/admin/users")
+async def admin_list_users(admin: dict = Depends(require_admin)):
+    return {"users": [_public_user(u) for u in list_users()]}
+
+
+@app.patch("/api/admin/users/{user_id}/role")
+async def admin_update_user_role(user_id: int, payload: RoleUpdate, admin: dict = Depends(require_admin)):
+    role = str(payload.role or "").strip().lower()
+    if role not in ALLOWED_ROLES:
+        raise HTTPException(status_code=400, detail=f"Role không hợp lệ. Chọn một trong: {', '.join(sorted(ALLOWED_ROLES))}.")
+    if int(admin["id"]) == user_id and role != "admin":
+        raise HTTPException(status_code=400, detail="Không thể tự gỡ quyền admin của chính mình.")
+    updated = set_user_role(user_id, role)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Không tìm thấy người dùng.")
+    return {"user": _public_user(updated)}
 
 
 templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
@@ -1298,7 +1410,7 @@ async def list_problemsets():
 
 
 @app.get("/api/problemsets/manage")
-async def list_problemsets_manage(_: None = Depends(require_management)):
+async def list_problemsets_manage(_: dict = Depends(require_admin_or_management)):
     items = load_problemsets()
     valid = existing_problem_ids()
     return [serialize_problemset(ps, valid, include_problem_ids=True) for ps in items]
@@ -1326,14 +1438,16 @@ async def unlock_management(payload: ManagementUnlock):
 
 
 @app.get("/api/management/status")
-async def management_status(x_management_token: Optional[str] = Header(default=None)):
+async def management_status(request: Request, x_management_token: Optional[str] = Header(default=None)):
     _cleanup_management_tokens()
     token = (x_management_token or "").strip()
-    return {"unlocked": bool(token and token in MANAGEMENT_TOKENS)}
+    user = get_optional_user(request)
+    is_admin = bool(user and _normalize_role(user) == "admin")
+    return {"unlocked": is_admin or bool(token and token in MANAGEMENT_TOKENS), "admin": is_admin}
 
 
 @app.post("/api/problemsets")
-async def create_problemset(payload: ProblemsetCreate, _: None = Depends(require_management)):
+async def create_problemset(payload: ProblemsetCreate, _: dict = Depends(require_admin_or_management)):
     title = payload.title.strip()
     if not title:
         raise HTTPException(status_code=400, detail="Title không được để trống.")
@@ -1425,7 +1539,7 @@ async def unlock_problemset(ps_id: str, payload: ProblemsetUnlock):
 
 
 @app.put("/api/problemsets/{ps_id}")
-async def update_problemset(ps_id: str, payload: ProblemsetUpdate, _: None = Depends(require_management)):
+async def update_problemset(ps_id: str, payload: ProblemsetUpdate, _: dict = Depends(require_admin_or_management)):
     items = load_problemsets()
     idx = next((i for i, item in enumerate(items) if item["id"] == ps_id), None)
     if idx is None:
@@ -1470,7 +1584,7 @@ async def update_problemset(ps_id: str, payload: ProblemsetUpdate, _: None = Dep
 
 
 @app.delete("/api/problemsets/{ps_id}")
-async def delete_problemset(ps_id: str, _: None = Depends(require_management)):
+async def delete_problemset(ps_id: str, _: dict = Depends(require_admin_or_management)):
     items = load_problemsets()
     remaining = [item for item in items if item["id"] != ps_id]
     if len(remaining) == len(items):
@@ -1491,7 +1605,7 @@ async def list_problems():
 
 @app.post("/api/problems")
 async def create_problem(
-    _: None = Depends(require_management),
+    _: dict = Depends(require_admin_or_management),
     problem_id: str = Form(...),
     title: str = Form(...),
     statement: str = Form(""),
@@ -1625,7 +1739,7 @@ async def create_problem(
 
 @app.post("/api/problems/bulk-import")
 async def bulk_import_problems(
-    _: None = Depends(require_management),
+    _: dict = Depends(require_admin_or_management),
     bundle_zip: UploadFile = File(...),
     problemset_id: str = Form(""),
     create_problemset_title: str = Form(""),
@@ -1900,7 +2014,7 @@ async def get_problem(problem_id: str):
 @app.post("/api/problems/{problem_id}/tests")
 async def upload_problem_tests(
     problem_id: str,
-    _: None = Depends(require_management),
+    _: dict = Depends(require_admin_or_management),
     zip_file: Optional[UploadFile] = File(None),
     test_files: List[UploadFile] = File(default=[]),
     replace: bool = Form(False),
@@ -1965,7 +2079,7 @@ async def upload_problem_tests(
 @app.put("/api/problems/{problem_id}")
 async def update_problem(
     problem_id: str,
-    _: None = Depends(require_management),
+    _: dict = Depends(require_admin_or_management),
     title: str = Form(...),
     statement: str = Form(""),
 ):
@@ -1997,7 +2111,7 @@ async def get_problem_asset(problem_id: str, filename: str):
 
 
 @app.post("/api/problems/{problem_id}/images")
-async def upload_problem_images(problem_id: str, _: None = Depends(require_management), images: List[UploadFile] = File(...)):
+async def upload_problem_images(problem_id: str, _: dict = Depends(require_admin_or_management), images: List[UploadFile] = File(...)):
     p_dir = DATA_DIR / problem_id
     if not p_dir.exists():
         raise HTTPException(status_code=404, detail="Không tìm thấy bài tập.")
@@ -2033,7 +2147,7 @@ async def upload_problem_images(problem_id: str, _: None = Depends(require_manag
 
 
 @app.post("/api/problems/{problem_id}/pdfs")
-async def upload_problem_pdfs(problem_id: str, _: None = Depends(require_management), pdf_files: List[UploadFile] = File(...)):
+async def upload_problem_pdfs(problem_id: str, _: dict = Depends(require_admin_or_management), pdf_files: List[UploadFile] = File(...)):
     p_dir = DATA_DIR / problem_id
     if not p_dir.exists():
         raise HTTPException(status_code=404, detail="Không tìm thấy bài tập.")
@@ -2206,8 +2320,10 @@ async def list_submissions(problem_id: str, problemset_id: str = "", user: dict 
     p_dir = DATA_DIR / problem_id
     if not p_dir.exists():
         raise HTTPException(status_code=404, detail="Không tìm thấy bài tập.")
-    uid = int(user["id"])
-    uemail = str(user.get("email") or "")
+    # admin / ta có quyền xem mọi submission (kể cả legacy); user thường chỉ xem của mình.
+    privileged = _normalize_role(user) in {"ta", "admin"}
+    uid = None if privileged else int(user["id"])
+    uemail = "" if privileged else str(user.get("email") or "")
     current = load_submissions(problem_id, problemset_id, user_id=uid, user_email=uemail)
     all_subs = load_all_submissions(problem_id, user_id=uid, user_email=uemail)
     review = review_lock_state(problem_id, all_subs)
@@ -2242,8 +2358,9 @@ async def get_submission(problem_id: str, submission_id: str, problemset_id: str
     p_dir = DATA_DIR / problem_id
     if not p_dir.exists():
         raise HTTPException(status_code=404, detail="Không tìm thấy bài tập.")
-    uid = int(user["id"])
-    uemail = str(user.get("email") or "")
+    privileged = _normalize_role(user) in {"ta", "admin"}
+    uid = None if privileged else int(user["id"])
+    uemail = "" if privileged else str(user.get("email") or "")
     filename = f"{Path(submission_id).name}.json"
     sub_file = None
     found_scope = ""
@@ -2267,11 +2384,11 @@ async def get_submission(problem_id: str, submission_id: str, problemset_id: str
     if sub_file is None:
         raise HTTPException(status_code=404, detail="Không tìm thấy submission.")
     data = json.loads(sub_file.read_text(encoding="utf-8"))
-    # Ownership check: only the owner can read their submission (legacy no-owner submissions hidden).
-    if not _submission_belongs_to_user(data, user_id=uid, user_email=uemail):
+    # Ownership check: admin/ta xem được tất cả; user thường chỉ xem của mình (legacy ẩn).
+    if not privileged and not _submission_belongs_to_user(data, user_id=uid, user_email=uemail):
         raise HTTPException(status_code=403, detail="Bạn không có quyền xem submission này.")
-    # Submission của problemset hiện tại chỉ mở sau khi có ít nhất 1 AC ở scope này.
-    if problemset_id and found_scope == problemset_id and not current_scope_has_ac(problem_id, problemset_id, user_id=uid, user_email=uemail):
+    # Submission của problemset hiện tại chỉ mở sau khi có ít nhất 1 AC ở scope này (miễn trừ admin/ta).
+    if not privileged and problemset_id and found_scope == problemset_id and not current_scope_has_ac(problem_id, problemset_id, user_id=uid, user_email=uemail):
         raise HTTPException(status_code=404, detail="Submission sẽ hiện sau khi bạn nộp AC 1 lần ở problemset này.")
     return data
 

@@ -32,6 +32,7 @@ services:
       CORS_ORIGINS: ${CORS_ORIGINS:-}
       AUTH_COOKIE_SECURE: ${AUTH_COOKIE_SECURE:-}
       AUTH_COOKIE_NAME: ${AUTH_COOKIE_NAME:-oj_session}
+      ADMIN_EMAILS: ${ADMIN_EMAILS:-}
     volumes:
       # Giữ toàn bộ bài tập, bộ test, ảnh/PDF, submissions & problemsets bền vững
       - ./local-oj/oj_data:/app/local-oj/oj_data

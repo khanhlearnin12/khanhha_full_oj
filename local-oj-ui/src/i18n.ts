@@ -209,6 +209,19 @@ const vi = {
   authError: "Đăng nhập Google thất bại. Vui lòng thử lại.",
   authRequired: "Vui lòng đăng nhập với Google để nộp bài và xem lịch sử submission.",
   authSessionExpired: "Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại với Google.",
+  // RBAC / Admin
+  adminTabUsers: "Người dùng",
+  adminUsersTitle: "Quản lý người dùng & phân quyền",
+  adminUsersDesc: "Chỉ admin mới truy cập được mục này. Role admin được tự động cấp cho email trong ADMIN_EMAILS khi đăng nhập.",
+  adminUsersLoading: "Đang tải danh sách người dùng...",
+  adminUsersEmpty: "Chưa có người dùng nào đăng ký.",
+  adminUsersRefresh: "Làm mới",
+  adminUsersProblem: "Không cập nhật được quyền người dùng.",
+  adminUsersUpdated: "Đã cập nhật quyền cho {email} → {role}.",
+  forbidden: "Bạn không có quyền truy cập mục này (403 Forbidden).",
+  roleUser: "user",
+  roleTa: "ta",
+  roleAdmin: "admin",
 };
 
 type Key = keyof typeof vi;
@@ -416,6 +429,19 @@ const en: Record<Key, string> = {
   authError: "Google sign-in failed. Please try again.",
   authRequired: "Please sign in with Google to submit code and view your submission history.",
   authSessionExpired: "Your session has expired. Please sign in with Google again.",
+  // RBAC / Admin
+  adminTabUsers: "Users",
+  adminUsersTitle: "Users & Roles",
+  adminUsersDesc: "Admin only. Emails listed in ADMIN_EMAILS are automatically promoted to admin on Google sign-in.",
+  adminUsersLoading: "Loading users...",
+  adminUsersEmpty: "No registered users yet.",
+  adminUsersRefresh: "Refresh",
+  adminUsersProblem: "Could not update the user's role.",
+  adminUsersUpdated: "Updated {email} → {role}.",
+  forbidden: "You do not have permission to access this (403 Forbidden).",
+  roleUser: "user",
+  roleTa: "ta",
+  roleAdmin: "admin",
 };
 
 const zhTW: Record<Key, string> = {
@@ -621,6 +647,19 @@ const zhTW: Record<Key, string> = {
   authError: "Google 登入失敗，請再試一次。",
   authRequired: "請先使用 Google 登入，才能提交程式碼並查看提交紀錄。",
   authSessionExpired: "登入工作階段已過期，請重新使用 Google 登入。",
+  // RBAC / Admin
+  adminTabUsers: "使用者",
+  adminUsersTitle: "使用者與權限管理",
+  adminUsersDesc: "僅 admin 可存取。ADMIN_EMAILS 中的 Google 信箱登入時會自動升級為 admin。",
+  adminUsersLoading: "正在載入使用者清單...",
+  adminUsersEmpty: "尚無註冊使用者。",
+  adminUsersRefresh: "重新整理",
+  adminUsersProblem: "無法更新使用者權限。",
+  adminUsersUpdated: "已更新 {email} → {role}。",
+  forbidden: "您沒有權限存取此處 (403 Forbidden)。",
+  roleUser: "user",
+  roleTa: "ta",
+  roleAdmin: "admin",
 };
 
 const DICT: Record<Locale, Record<Key, string>> = { vi, en, "zh-TW": zhTW };
