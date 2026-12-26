@@ -1159,23 +1159,43 @@ def save_submission(problem_id: str, sub: Submission, result: dict) -> dict:
     return entry
 
 
-def load_submissions(problem_id: str, problemset_id: str = "") -> list[dict]:
+def _submission_belongs_to_user(data: dict, user_id: Optional[int] = None, user_email: Optional[str] = None) -> bool:
+    """Ownership check. Legacy submissions (no user_id) are hidden from regular users."""
+    if user_id is None and not user_email:
+        return True
+    owner_id = data.get("user_id")
+    if owner_id is not None and user_id is not None:
+        try:
+            if int(owner_id) == int(user_id):
+                return True
+        except (TypeError, ValueError):
+            pass
+    owner_email = str(data.get("user_email") or "").strip().lower()
+    if owner_email and user_email and owner_email == str(user_email).strip().lower():
+        return True
+    # Legacy record (no user_id/email match): do not expose to regular users.
+    return False
+
+
+def load_submissions(problem_id: str, problemset_id: str = "", user_id: Optional[int] = None, user_email: Optional[str] = None) -> list[dict]:
     items = []
     for f in submission_files(problem_id, problemset_id):
         try:
             data = json.loads(f.read_text(encoding="utf-8"))
-            items.append({
-                "id": data.get("id", f.stem),
-                "problem_id": problem_id,
-                "problemset_id": data.get("problemset_id", ""),
-                "language": data.get("language"),
-                "time_limit": data.get("time_limit"),
-                "overall": data.get("overall"),
-                "created_at": data.get("created_at"),
-                "code_preview": "\n".join((data.get("code") or "").splitlines()[:10])[:600],
-            })
         except Exception:
             continue
+        if not _submission_belongs_to_user(data, user_id=user_id, user_email=user_email):
+            continue
+        items.append({
+            "id": data.get("id", f.stem),
+            "problem_id": problem_id,
+            "problemset_id": data.get("problemset_id", ""),
+            "language": data.get("language"),
+            "time_limit": data.get("time_limit"),
+            "overall": data.get("overall"),
+            "created_at": data.get("created_at"),
+            "code_preview": "\n".join((data.get("code") or "").splitlines()[:10])[:600],
+        })
     return items
 
 
@@ -1191,7 +1211,7 @@ def all_submission_dirs(problem_id: str) -> list[tuple[str, Path]]:
     return result
 
 
-def load_all_submissions(problem_id: str) -> list[dict]:
+def load_all_submissions(problem_id: str, user_id: Optional[int] = None, user_email: Optional[str] = None) -> list[dict]:
     """Toàn bộ submission của bài trên mọi problemset (dùng để hiện lại bài cũ)."""
     subs_root = DATA_DIR / problem_id / "submissions"
     if not subs_root.exists():
@@ -1207,6 +1227,8 @@ def load_all_submissions(problem_id: str) -> list[dict]:
         try:
             data = json.loads(f.read_text(encoding="utf-8"))
         except Exception:
+            continue
+        if not _submission_belongs_to_user(data, user_id=user_id, user_email=user_email):
             continue
         stored = data.get("problemset_id")
         if stored:
@@ -1226,18 +1248,18 @@ def load_all_submissions(problem_id: str) -> list[dict]:
     return items
 
 
-def current_scope_has_ac(problem_id: str, problemset_id: str) -> bool:
-    """Đã có ít nhất 1 AC trong problemset hiện tại cho bài này chưa."""
-    return any(s.get("overall") == "AC" for s in load_submissions(problem_id, problemset_id))
+def current_scope_has_ac(problem_id: str, problemset_id: str, user_id: Optional[int] = None, user_email: Optional[str] = None) -> bool:
+    """Đã có ít nhất 1 AC trong problemset hiện tại cho bài này (theo đúng user) chưa."""
+    return any(s.get("overall") == "AC" for s in load_submissions(problem_id, problemset_id, user_id=user_id, user_email=user_email))
 
 
 def review_lock_state(problem_id: str, all_subs: Optional[list[dict]] = None) -> dict:
-    """Trạng thái khoá danh sách submission theo chu kỳ ôn tập (riêng cho từng bài).
+    """Trạng thái khoá danh sách submission theo chu kỳ ôn tập (riêng cho từng bài & từng user).
 
     Đếm mọi AC của bài trên tất cả problemset. Khi đã đạt ngưỡng và lần AC gần nhất
     cách đây đủ số ngày cấu hình thì khoá. Nộp AC lại làm lần AC gần nhất mới -> mở khoá.
     """
-    subs = all_subs if all_subs is not None else load_all_submissions(problem_id)
+    subs = all_subs if all_subs is not None else []
     ac_times = [
         int(s["created_at"])
         for s in subs
@@ -2184,8 +2206,10 @@ async def list_submissions(problem_id: str, problemset_id: str = "", user: dict 
     p_dir = DATA_DIR / problem_id
     if not p_dir.exists():
         raise HTTPException(status_code=404, detail="Không tìm thấy bài tập.")
-    current = load_submissions(problem_id, problemset_id)
-    all_subs = load_all_submissions(problem_id)
+    uid = int(user["id"])
+    uemail = str(user.get("email") or "")
+    current = load_submissions(problem_id, problemset_id, user_id=uid, user_email=uemail)
+    all_subs = load_all_submissions(problem_id, user_id=uid, user_email=uemail)
     review = review_lock_state(problem_id, all_subs)
     # Chế độ unassigned: không có "problemset hiện tại" để khoá -> hiện hết như cũ.
     if not problemset_id:
@@ -2199,7 +2223,7 @@ async def list_submissions(problem_id: str, problemset_id: str = "", user: dict 
         }
 
     # Problemset cũ: hiện bình thường. Problemset hiện tại: ẩn cho tới khi có 1 AC.
-    unlocked = current_scope_has_ac(problem_id, problemset_id)
+    unlocked = current_scope_has_ac(problem_id, problemset_id, user_id=uid, user_email=uemail)
     old = [s for s in all_subs if (s.get("problemset_id") or "") != problemset_id]
     visible = old + (current if unlocked else [])
     visible.sort(key=lambda s: s.get("created_at") or 0, reverse=True)
@@ -2218,6 +2242,8 @@ async def get_submission(problem_id: str, submission_id: str, problemset_id: str
     p_dir = DATA_DIR / problem_id
     if not p_dir.exists():
         raise HTTPException(status_code=404, detail="Không tìm thấy bài tập.")
+    uid = int(user["id"])
+    uemail = str(user.get("email") or "")
     filename = f"{Path(submission_id).name}.json"
     sub_file = None
     found_scope = ""
@@ -2240,10 +2266,14 @@ async def get_submission(problem_id: str, submission_id: str, problemset_id: str
 
     if sub_file is None:
         raise HTTPException(status_code=404, detail="Không tìm thấy submission.")
+    data = json.loads(sub_file.read_text(encoding="utf-8"))
+    # Ownership check: only the owner can read their submission (legacy no-owner submissions hidden).
+    if not _submission_belongs_to_user(data, user_id=uid, user_email=uemail):
+        raise HTTPException(status_code=403, detail="Bạn không có quyền xem submission này.")
     # Submission của problemset hiện tại chỉ mở sau khi có ít nhất 1 AC ở scope này.
-    if problemset_id and found_scope == problemset_id and not current_scope_has_ac(problem_id, problemset_id):
+    if problemset_id and found_scope == problemset_id and not current_scope_has_ac(problem_id, problemset_id, user_id=uid, user_email=uemail):
         raise HTTPException(status_code=404, detail="Submission sẽ hiện sau khi bạn nộp AC 1 lần ở problemset này.")
-    return json.loads(sub_file.read_text(encoding="utf-8"))
+    return data
 
 
 # Serve built React UI (single-process mode) when available.

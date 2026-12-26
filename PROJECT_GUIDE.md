@@ -374,6 +374,8 @@ Khi upload ZIP:
 
 **Dependency bảo vệ**: `get_current_user` (`Depends`) đọc cookie, giải mã JWT, tra user trong DB; thiếu/sai/hết hạn → `401 Unauthorized`. Được gắn vào `POST /api/submit`, `GET /api/problems/{problem_id}/submissions`, `GET /api/problems/{problem_id}/submissions/{submission_id}`. Mỗi submission lưu thêm `user_id`, `user_email` (từ session, không nhận từ client).
 
+**Cách ly dữ liệu submission (user privacy)**: mọi thao tác đọc submission đều lọc theo chủ sở hữu (`_submission_belongs_to_user`: `user_id == user["id"]` hoặc `user_email == user["email"]`). Một user **chỉ thấy submission của chính mình**; nếu gọi thẳng `GET .../submissions/{id}` của user khác (hoặc submission legacy không có `user_id`) → `403 Forbidden`. `review_lock_state` và `current_scope_has_ac` cũng chỉ tính trên submission của đúng user hiện tại. Xem mục 4.8.
+
 #### `POST /api/management/unlock` (JSON)
 - Body `{ password }`. Xác thực mật khẩu quản lý của host (`MANAGEMENT_PASSWORD` hoặc file `management_password.txt`); sai trả `403`, đúng trả `{ ok: true, token }`.
 - Token được gửi qua header **`X-Management-Token`** cho mọi endpoint quản lý; hết hạn sau 7 ngày không hoạt động (mỗi request hợp lệ gia hạn).
@@ -489,15 +491,18 @@ Body: `{ "problem_id", "problemset_id" (tuỳ chọn), "language", "code", "time
 - Mọi lần chấm (kể cả CE) đều được lưu vào `submissions/`, kèm `submission_id` trong response.
 
 #### `GET /api/problems/{problem_id}/submissions`
-- Query `?problemset_id=<id>` (tuỳ chọn). Trả `{ "problem_id", "problemset_id", "submissions", "current_unlocked", "hidden_current_count" }`, sắp xếp mới nhất trước.
-- Có `problemset_id`: `submissions` gồm mọi submission của **các problemset khác** (luôn hiện) + submission của problemset hiện tại **chỉ khi đã có ≥ 1 AC trong scope này**. Khi chưa có AC, current bị loại khỏi `submissions` và đếm ở `hidden_current_count`, `current_unlocked = false`.
-- Không truyền `problemset_id`: đọc `submissions/unassigned/` + file phẳng cũ của bản trước; không áp dụng khoá (`current_unlocked = true`).
-- Sau khi user nộp AC trong problemset hiện tại, gọi lại API là `current_unlocked` chuyển `true` và các submission current xuất hiện (kể cả các lần WA trước đó).
+- Yêu cầu đăng nhập và **chỉ trả submission của chính user đó** (`load_submissions` / `load_all_submissions` nhận `user_id`, `user_email` từ `get_current_user`); submission legacy không có `user_id`/`user_email` khớp bị ẩn.
+- Query `?problemset_id=<id>` (tuỳ chọn). Trả `{ "problem_id", "problemset_id", "submissions", "current_unlocked", "hidden_current_count", ...review }`, sắp xếp mới nhất trước.
+- Có `problemset_id`: `submissions` gồm mọi submission **của user** ở các problemset khác (luôn hiện) + submission của problemset hiện tại **chỉ khi user đã có ≥ 1 AC trong scope này**. Khi chưa có AC, current bị loại khỏi `submissions` và đếm ở `hidden_current_count`, `current_unlocked = false`.
+- Không truyền `problemset_id`: đọc `submissions/unassigned/` + file phẳng cũ (chỉ nếu khớp chủ sở hữu); không áp dụng khoá (`current_unlocked = true`).
+- `review_locked` / `review_ac_count` / `latest_ac_at` được tính riêng từ `all_subs` đã lọc theo user hiện tại.
+- Sau khi user nộp AC trong problemset hiện tại, gọi lại API là `current_unlocked` chuyển `true` và các submission current của user đó xuất hiện (kể cả các lần WA trước đó).
 
 #### `GET /api/problems/{problem_id}/submissions/{submission_id}`
+- Yêu cầu đăng nhập. Sau khi đọc file JSON, kiểm tra quyền sở hữu qua `_submission_belongs_to_user`: nếu `user_id`/`user_email` không khớp user hiện tại (hoặc là submission legacy không có chủ sở hữu) → **403 Forbidden**.
 - Query `?problemset_id=<id>` (tuỳ chọn). Trả full `SubmissionDetail` (code + kết quả) để UI nạp lại code cũ.
-- Submission ở **problemset khác** (cũ) luôn đọc được bình thường.
-- Submission thuộc **problemset hiện tại** chỉ đọc được khi đã có ≥ 1 AC trong scope đó; nếu chưa có thì trả **404** (kể cả biết `submission_id`). Điều này chặn việc bypass ẩn bằng cách gọi thẳng API chi tiết.
+- Submission ở **problemset khác** (cũ) của chính user luôn đọc được bình thường.
+- Submission thuộc **problemset hiện tại** chỉ đọc được khi đã có ≥ 1 AC trong scope đó của chính user; nếu chưa có thì trả **404** (kể cả biết `submission_id`). Điều này chặn việc bypass ẩn bằng cách gọi thẳng API chi tiết.
 
 ### 4.6. Cách backend chấm input/output (chi tiết)
 
@@ -574,16 +579,19 @@ Khoá mật khẩu sau khi end:
 
 Đây là **điều chỉnh** so với mục 18.(1) ở phần `update_session` (ban đầu tách hẳn submission theo problemset). Hành vi hiện tại:
 
-| Scope submission | Hiện khi nào |
+| Scope submission | Hiện khi nào (chỉ cho **chính chủ sở hữu**) |
 | --- | --- |
 | Problemset **khác** (cũ) — cùng bài được dùng lại | Luôn hiện bình thường, kể cả chi tiết/code |
 | Problemset **hiện tại** | Ẩn cho tới khi user nộp đạt **AC ít nhất 1 lần** cho bài đó trong problemset hiện tại |
 | Chế độ **unassigned** | Hiện bình thường, không bị khoá |
+| Submission của **user khác** hoặc **legacy không có `user_id`** | Luôn ẩn (list lọc bỏ; đọc chi tiết trả `403`) |
 
 - Backend:
-  - `current_scope_has_ac(problem_id, problemset_id)` kiểm tra có submission `overall == "AC"` trong scope hiện tại.
-  - `load_all_submissions()` gộp mọi scope để lấy phần submission cũ; `list_submissions()` trả `submissions` (cũ + current nếu đã mở), `current_unlocked`, `hidden_current_count`.
-  - `get_submission()` vẫn cho đọc submission scope khác; với submission của scope hiện tại thì từ chối **404** khi chưa có AC (chặn bypass qua API chi tiết).
+  - `load_submissions(..., user_id, user_email)` / `load_all_submissions(..., user_id, user_email)` lọc bằng `_submission_belongs_to_user` (`user_id` khớp, hoặc fallback `user_email`); legacy không có chủ sở hữu bị loại.
+  - `current_scope_has_ac(problem_id, problemset_id, user_id, user_email)` kiểm tra có submission `overall == "AC"` **của đúng user** trong scope hiện tại.
+  - `review_lock_state(problem_id, all_subs)` nhận `all_subs` đã lọc theo user → AC của người khác không mở khoá ôn tập cho user này.
+  - `list_submissions()` trả `submissions` (cũ + current nếu đã mở), `current_unlocked`, `hidden_current_count`, `review_*` — tất cả ở phạm vi user hiện tại.
+  - `get_submission()` kiểm tra ownership trước: khác user / legacy → **403**; còn submission của scope hiện tại chưa có AC của chính user → **404** (chặn bypass qua API chi tiết).
 - Frontend: `fetchSubmissions()` nạp 3 giá trị trên; khối Submissions hiện dòng 🔒 "Submission của problemset hiện tại ({count}) sẽ hiện sau khi bạn nộp AC 1 lần. Các problemset cũ vẫn xem bình thường." Sau khi `handleCodeSubmit()` nhận `overall === "AC"`, hàm reload submissions → current hiện ra (cả các lần WA trước đó).
 - Tính AC theo **từng bài trong từng problemset**: AC ở bài A/set X không mở submission của bài B/set X, và AC ở set Y không mở submission của set X.
 - Ngoài ra, khối Submissions có nút **"Ẩn danh sách"/"Hiện danh sách"** để thu gọn/mở toàn bộ nội dung (độc lập với cơ chế khoá ở trên và với nút "Xem code" từng item); trạng thái này nằm trong cookie `local-oj-session` (`submissionsVisible`) nên reload vẫn giữ nguyên (xem mục (20)).
@@ -651,7 +659,7 @@ Khoá mật khẩu sau khi end:
 - **Queue chấm có giới hạn (đã thêm)**: `JUDGE_MAX_CONCURRENT` mặc định `1` (tối đa `2`), dùng `asyncio.Semaphore` + `asyncio.to_thread` nên các request dư xếp hàng chứ không chạy đồng loạt; chờ quá 300s trả 503. **Vẫn chưa có sandbox/isolate hoàn toàn** khi `JUDGE_MODE=local` (dùng `JUDGE_MODE=docker` để cô lập).
 - **Dữ liệu local**: bài/test nằm trong `local-oj/oj_data/` (nên backup nếu cần).
 - **Upload ZIP replace**: upload cùng `problem_id` sẽ ghi đè bài cũ (kể cả thư mục `submissions/` của bài đó).
-- **Submission theo problemset**: cùng 1 bài dùng lại ở 2 problemset sẽ có 2 lịch sử nộp riêng. Submission của problemset **cũ vẫn hiện** khi xem bài ở set khác; submission của problemset **hiện tại bị ẩn** cho tới khi nộp AC 1 lần trong set đó (xem mục 4.8).
+- **Submission theo problemset & riêng tư theo user**: cùng 1 bài dùng lại ở 2 problemset sẽ có 2 lịch sử nộp riêng. Mỗi user **chỉ xem được submission/code của chính mình** (khác user hoặc legacy không có chủ sở hữu → ẩn / `403` khi gọi thẳng). Submission của problemset **cũ vẫn hiện** khi xem bài ở set khác; submission của problemset **hiện tại bị ẩn** cho tới khi chính user nộp AC 1 lần trong set đó (xem mục 4.8).
 - **Server cũ trên cổng 8000**: sau khi cập nhật code, phải restart uvicorn nếu không sẽ gặp `405/404` ở `/api/management/unlock` và UI/API lệch phiên bản (`./run.sh` có cảnh báo phát hiện sớm).
 - **macOS + `<bits/stdc++.h>`**: tự động xử lý (xem mục 4.10). Nếu vẫn `CE`, kiểm tra dòng `[Local OJ] C++ compiler:` trong terminal và thử `CPP_COMPILER=/opt/homebrew/bin/g++-16 ./run.sh`.
 - **Cookie phiên**: `local-oj-session` chỉ lưu trạng thái UI + token mở khoá ở phía browser (7 ngày, `SameSite=Lax`); token vẫn nằm trong memory backend nên restart backend phải nhập lại mật khẩu. Problemset đã end tự động vô hiệu token cũ dù cookie còn.
@@ -984,6 +992,19 @@ Hai yêu cầu: (1) nút tham gia Discord `https://discord.gg/jQzGtQpta`, (2) đ
 - **Frontend**: `types.ts` thêm `AuthUser`; `App.tsx` thêm state auth, gọi `/api/auth/me` lúc mount, nút **Sign in with Google** (`window.location.assign("/api/auth/google/login")`), loading/error banner (gồm `?auth_error=1`), hiển thị avatar/tên + nút **Log out**, xử lý `401` khi submit/xem submissions; i18n + CSS tương ứng.
 - **Cấu hình server / CI-CD**: cập nhật `.env.example`, `docker-compose.yml` (truyền biến auth từ `.env`, không ghi file), `PROJECT_GUIDE.md` mục 4.11. `.github/workflows/deploy.yml` giữ nguyên (chỉ pull + restart, không đụng `.env`/`oj_data`).
 - **Kiểm tra**: `python3 -m py_compile local-oj/app.py`, `npm --prefix local-oj-ui run build`, `npm --prefix local-oj-ui run lint` (0 warning); test uvicorn tạm với env test: 401 trên endpoint protected, redirect login có state cookie, state sai bị từ chối, JWT bị sửa bị từ chối, `/api/auth/me` trả user, logout xoá cookie, CORS dev + prod đều đúng; dữ liệu thật trong `local-oj/oj_data/` không bị đụng.
+
+### 25) Cách ly dữ liệu submission theo user (user privacy)
+
+Vấn đề: `list_submissions` và `get_submission` đã yêu cầu `get_current_user` nhưng chưa lọc theo user, nên user đã đăng nhập có thể xem submission/code của người khác (và AC của người khác làm mở `review_lock`/scope AC cho mình).
+
+- **Backend `local-oj/app.py`**:
+  - Thêm `_submission_belongs_to_user(data, user_id, user_email)`: khớp `user_id == user["id"]` (hoặc fallback `user_email == user["email"]`); **submission legacy không có `user_id`/`user_email` bị ẩn** khỏi user thường.
+  - `load_submissions()` và `load_all_submissions()` nhận `user_id`, `user_email` và bỏ qua bản ghi không thuộc user; `current_scope_has_ac()` cũng nhận `user_id`, `user_email`.
+  - `review_lock_state()` dùng `all_subs` đã lọc theo user (không tự gọi `load_all_submissions()` toàn hệ thống) → trạng thái ôn tập tính riêng cho từng user.
+  - `list_submissions()` truyền `user["id"]` / `user["email"]` cho mọi hàm trên → chỉ trả submission + review state của chính user.
+  - `get_submission()` đọc JSON xong kiểm tra ownership → **403 Forbidden** nếu thuộc user khác hoặc legacy; vẫn giữ **404** nếu scope hiện tại chưa có AC của chính user.
+- **`PROJECT_GUIDE.md`**: cập nhật mục 3.5/4.5/4.8/5 và ghi chú cách ly ở mục 24/25.
+- **Kiểm tra**: `python3 -m py_compile local-oj/app.py` pass; test uvicorn với `DATA_DIR` tạm và 3 user A/B/C: A chỉ thấy 3 submission của mình (review_ac_count=2), B chỉ thấy của B (7), C với 6 AC cũ thì `review_locked=True` trong khi A/B không bị ảnh hưởng; A đọc chi tiết của B / legacy → `403`, chủ sở hữu đọc được `200`; scope AC (`current_unlocked`) cũng tách riêng A (`False`) vs B (`True`). Dữ liệu thật trong `local-oj/oj_data/` không bị đụng.
 
 ### problem_meet
 
