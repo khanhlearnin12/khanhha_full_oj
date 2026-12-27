@@ -25,6 +25,8 @@ export interface ProblemSummary {
   test_count: number;
   image_count?: number;
   pdf_count?: number;
+  /** True when the current user has at least one AC in the active problemset. */
+  is_solved?: boolean;
 }
 
 export interface SampleTest {
@@ -137,4 +139,95 @@ export interface BulkImportResponse {
   failed: BulkImportSkipped[];
   problemset_id?: string | null;
   problemset_title?: string | null;
+}
+
+// --- Announcements & staff management ---
+export interface Announcement {
+  id: number;
+  title: string;
+  content_md: string;
+  is_pinned: boolean;
+  is_published: boolean;
+  author_id: number | null;
+  author_name: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ManagementUser extends AuthUser {
+  username?: string;
+  submission_count?: number;
+  ac_count?: number;
+}
+
+export interface StaffSubmission {
+  id: string;
+  problem_id: string;
+  problemset_id: string;
+  language: string;
+  overall: Verdict;
+  created_at: number;
+  created_at_iso: string;
+  month: string;
+  user_id: number;
+  user_email: string;
+  username: string;
+  display_name: string;
+  code?: string;
+}
+
+export interface StaffSubmissionListResponse {
+  submissions: StaffSubmission[];
+  total: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
+}
+
+export interface MonthlyRankingRow {
+  rank: number;
+  user_id: number;
+  username: string;
+  display_name: string;
+  email: string;
+  total_submissions: number;
+  total_ac: number;
+  unique_ac_problems: number;
+}
+
+export interface MonthlyRankingResponse {
+  month: string;
+  rankings: MonthlyRankingRow[];
+}
+
+export type ProblemStatusCode = "AC" | "ATTEMPTED" | "UNSOLVED";
+
+export interface ProblemSetRankingRow {
+  rank: number;
+  user_id: number;
+  username: string;
+  display_name: string;
+  solved_count: number;
+  total_submissions: number;
+  last_ac_time: number | null;
+  statuses: Record<string, ProblemStatusCode>;
+  attempts: Record<string, number>;
+}
+
+export interface ProblemSetRankingResponse {
+  problem_set_id: string;
+  title: string;
+  problem_ids: string[];
+  rankings: ProblemSetRankingRow[];
+}
+
+export interface ProblemsetSolversResponse {
+  problem_set_id: string;
+  solvers: Record<string, Array<{
+    user_id: number;
+    username: string;
+    display_name: string;
+    attempts: number;
+    last_ac_time: number | null;
+  }>>;
 }

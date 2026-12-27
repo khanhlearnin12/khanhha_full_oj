@@ -8,12 +8,13 @@ Tài liệu này mô tả cấu trúc và cách hoạt động của dự án **
 - Kiến trúc:
   - **Frontend** (`local-oj-ui/`): React SPA, gọi API `/api/*`.
   - **Backend** (`local-oj/`): FastAPI phục vụ API + lưu test + biên dịch/chạy code.
-  - **Dữ liệu** (`local-oj/oj_data/`): lưu metadata bài, cặp test `.in/.out`, submissions, problemsets và mật khẩu quản lý (`management_password.txt`) trên đĩa.
-- **Bảo vệ quản lý & RBAC**: tab **Management / Admin** chỉ hiện khi user đăng nhập Google có `role = admin` (tự cấp cho email trong `ADMIN_EMAILS`); các endpoint quản lý yêu cầu `role = admin` hoặc token mật khẩu Management (legacy). Có `ta` (xem mọi submission, không quản lý) và `user` (chỉ xem submission của mình).
+  - **Dữ liệu** (`local-oj/oj_data/`): lưu metadata bài, cặp test `.in/.out`, submissions, problemsets và mật khẩu quản lý (`management_password.txt`) trên đĩa; hồ sơ người dùng và **thông báo (announcements)** lưu trong SQLite `oj_data/users.db`.
+- **Bảo vệ quản lý & RBAC**: tab **Management / Admin** hiện với `role = admin` hoặc `ta` (xem mọi submission, quản lý thông báo, bảng xếp hạng và export; không đổi role/quản lý bài); `admin` tự cấp cho email trong `ADMIN_EMAILS`. Các endpoint quản lý bài/problemset yêu cầu `role = admin` hoặc token mật khẩu Management (legacy); endpoint staff submissions/rankings/announcements yêu cầu `require_staff` (`admin`/`ta`, `user` → `403`); sub-tab **Users** chỉ dành cho `admin`. `user` thường chỉ xem submission của mình và bảng xếp hạng tổng hợp của problemset.
 - **Queue chấm có giới hạn**: chỉ chấm 1 submission tại một thời điểm (có thể đặt 2 qua `JUDGE_MAX_CONCURRENT`), các submit đồng loạt xếp hàng thay vì chạy cùng lúc làm treo CPU (máy yếu / 40–60 học sinh nộp cùng lúc).
 - **Hỗ trợ `<bits/stdc++.h>` trên macOS**: tự chọn GNU GCC từ Homebrew (`g++-16`, `g++-15`...), hoặc dùng header tương thích `local-oj/compat/bits/stdc++.h` khi chỉ có Apple Clang.
 - **Đăng nhập Google OAuth 2.0 + RBAC**: xác thực Google ID token trên FastAPI bằng `google-auth`, lưu user kèm `role` (`user`/`ta`/`admin`) vào SQLite (`oj_data/users.db`), cấp session JWT trong cookie `HttpOnly; Secure; SameSite=Lax`. `/api/submit` và xem lịch sử submission yêu cầu đăng nhập (`401` nếu thiếu/sai); endpoint quản lý & `/api/admin/*` yêu cầu role phù hợp (`403` nếu sai).
 - **Community / Discord**: nút "Join Discord" ở topbar + khối Community cuối trang trỏ tới `https://discord.gg/jQzGtQpta` (`target="_blank" rel="noopener noreferrer"`).
+- **Announcements & xếp hạng**: thông báo Markdown (SQLite, pinned trước) ngay dưới thanh điều hướng; public problem-set ranking chỉ trả dữ liệu tổng hợp (`AC`/`ATTEMPTED`/`UNSOLVED`, số lần nộp, thời điểm AC cuối, không trả `source_code`); staff (`admin`/`ta`) xem/lọc/export submissions (`.txt`, ZIP trong bộ nhớ), bảng xếp hạng tháng biểu đồ `recharts`, danh sách người AC mỗi bài.
 
 Luồng chính:
 1. Người dùng tạo bài và upload file `.zip` chứa test.
@@ -52,7 +53,9 @@ full_oj/
 │       ├── App.css
 │       ├── index.css
 │       ├── types.ts
+│       ├── Markdown.tsx      # render Markdown an toàn (react-markdown + remark-gfm + rehype-sanitize)
 │       ├── CodeEditor.tsx    # editor code: syntax highlight, số dòng, shortcut submit, auto-close thông minh
+│       ├── CodeViewer.tsx    # xem code submission read-only (dùng lại ở modal staff)
 │       ├── Snow.tsx          # hiệu ứng tuyết nền
 │       ├── Fireworks.tsx     # pháo hoa khi AC toàn bộ test
 │       ├── BackgroundSlideshow.tsx # đổi ảnh nền mỗi 10s (opacity 0.33)
@@ -65,7 +68,7 @@ full_oj/
     ├── templates/
     │   └── index.html        # UI cũ (Jinja) dùng trực tiếp qua backend
     └── oj_data/              # dữ liệu bài + test + problemsets + users (tạo lúc chạy, gitignored)
-        ├── users.db          # SQLite: hồ sơ người dùng Google (google_sub, email, name, picture, role, created_at, last_login)
+        ├── users.db          # SQLite: users (...) + announcements (id, title, content_md, is_pinned, is_published, author_id, created_at, updated_at)
         ├── management_password.txt  # mật khẩu Management tự sinh (hoặc đặt qua MANAGEMENT_PASSWORD)
         ├── problemsets.json  # danh sách problemset (title, date_time, end_time, tags, status, status_updated_at, hash password, problem_ids)
         └── <problem_id>/
@@ -96,8 +99,9 @@ full_oj/
 - **Bundler/dev server**: Vite 8 (`vite`) + plugin `@vitejs/plugin-react`.
 - **Lint**: `oxlint`.
 - **Syntax highlighting**: `prismjs` (highlight cho C/C++/Python trong editor).
+- **Markdown & biểu đồ**: `react-markdown` + `remark-gfm` + `rehype-sanitize` (render thông báo Markdown, chặn XSS); `recharts` (biểu đồ cột bảng xếp hạng tháng).
 - **Styling**: CSS thuần (`src/App.css`, `src/index.css`), không dùng UI library.
-- **Kiểu giao diện**: 1 trang (single-page) với 2 tab nội dung: **Gym** (giải đề: danh sách bài + đề + code + submit/kết quả + submissions) và **Management / Admin** (chỉ hiện với `role = admin`; gồm 3 sub-tab **Problemsets**, **Problems**, **Users** để quản lý bài/problemset và đổi role người dùng). Có **dark/light theme**, **hiệu ứng tuyết** bật/tắt, **background slideshow** (đổi ảnh mỗi 10s, opacity 0.33) và **pháo hoa** khi pass hết test.
+- **Kiểu giao diện**: 1 trang (single-page) với 2 tab nội dung: **Gym** (danh sách bài + đề + code + submit/kết quả + submissions + dấu ✓ bài đã AC + tab **Ranking** của problemset) và **Management / Admin** (hiện với `admin`/`ta`; sub-tab **Problemsets**, **Problems**, **Users** [admin-only], **Announcements**, **Submissions**, **Monthly Ranking**). Ngay dưới thanh Gym/Management là khối **Announcements** công khai (pinned trước). Có **dark/light theme**, **hiệu ứng tuyết** bật/tắt, **background slideshow** (đổi ảnh mỗi 10s, opacity 0.33) và **pháo hoa** khi pass hết test.
 - **Xác thực & cộng đồng**: topbar có nút **Sign in with Google** (chuyển tới `GET /api/auth/google/login`), trạng thái loading/error, và khi đã đăng nhập hiển thị avatar + tên + nút **Log out**; có nút **Join Discord** trên topbar và khối Community cuối trang (`https://discord.gg/jQzGtQpta`, `target="_blank" rel="noopener noreferrer"`).
 
 ### 3.2. Chạy frontend bằng công cụ gì
@@ -127,7 +131,8 @@ Các script (trong `package.json`):
 - `src/main.tsx`: entry point, mount React vào `#root`, import `App`.
 - `src/App.tsx`: toàn bộ logic UI + gọi API (state, 2 tab Gym/Management, form upload, submit, lịch sử submission, theme/snow/fireworks).
 - `src/CodeEditor.tsx`: editor code (overlay highlight bằng Prism + textarea + cột số dòng đồng bộ cuộn), hỗ trợ `Tab` / `Shift+Tab` (thụt/bỏ thụt cả đoạn), auto-indent, tự đóng cặp ngoặc/quote `( )`, `[ ]`, `{ }`, `< >`, `' '`, `" "` (smart auto-close), xoá cặp rỗng bằng Backspace, Enter tách dòng giữa ngoặc, autocomplete popup (identifier/member access + `Ctrl/Cmd+Space`, `↑/↓`, `Enter/Tab`, `Esc`), không chặn IME/Undo-Redo, `Alt + Enter` / `Cmd + Enter` (macOS) để submit.
-- `src/CodeViewer.tsx`: xem code submission dạng read-only có highlight Prism + line numbers.
+- `src/CodeViewer.tsx`: xem code submission dạng read-only có highlight Prism + line numbers (dùng lại trong modal xem code staff).
+- `src/Markdown.tsx`: render nội dung Markdown đã sanitize (`rehype-sanitize` default schema + `remark-gfm`), dùng cho thông báo công khai và live preview trong editor.
 - `src/Snow.tsx`: hiệu ứng tuyết canvas (có thể bật/tắt).
 - `src/Fireworks.tsx`: canvas pháo hoa chúc mừng khi `overall === "AC"` và mọi test đều AC (tự tắt sau ~4.5s).
 - `src/BackgroundSlideshow.tsx`: nền fixed gồm 5 ảnh trong `public/bg/`, đổi ảnh mỗi 10s với transition mờ dần, hiển thị opacity `0.33`.
@@ -141,10 +146,11 @@ Các script (trong `package.json`):
 
 Định nghĩa trong `src/types.ts`:
 - `UserRole = "user" | "ta" | "admin"`, `AuthUser { id, email, name, picture, role, created_at, last_login }`
+- `ManagementUser extends AuthUser { username?, submission_count?, ac_count? }`
 - `Language = "cpp" | "c" | "python"`
 - `Verdict = "AC" | "WA" | "TLE" | "RE" | "CE"`
 - `ProblemAsset { name, url }` (dùng cho cả ảnh và PDF)
-- `ProblemSummary { id, title, test_count, image_count?, pdf_count? }`
+- `ProblemSummary { id, title, test_count, image_count?, pdf_count?, is_solved? }` (`is_solved`: current user đã có ≥ 1 AC trong problemset đang mở, kể cả sau đó WA)
 - `ProblemDetail extends ProblemSummary { statement, sample, images?, pdfs? }`
 - `SampleTest { name, input, output }`
 - `TestCaseResult { test, verdict, time_ms, detail }`
@@ -160,6 +166,11 @@ Các script (trong `package.json`):
   - `status`: trạng thái **tự tính theo lịch** do backend trả về.
   - `manual_status`: trạng thái người dùng chọn trong form (dùng khi không đặt lịch).
 - `ProblemsetDetail extends ProblemsetSummary { locked, unlocked_after_end?, problems }`
+- `Announcement { id, title, content_md, is_pinned, is_published, author_id, author_name, created_at, updated_at }`
+- `StaffSubmission { id, problem_id, problemset_id, language, overall, created_at, created_at_iso, month, user_id, user_email, username, display_name, code? }`; `StaffSubmissionListResponse { submissions, total, page, page_size, total_pages }`
+- `MonthlyRankingRow { rank, user_id, username, display_name, email, total_submissions, total_ac, unique_ac_problems }`; `MonthlyRankingResponse { month, rankings }`
+- `ProblemStatusCode = "AC" | "ATTEMPTED" | "UNSOLVED"`; `ProblemSetRankingRow { rank, user_id, username, display_name, solved_count, total_submissions, last_ac_time, statuses, attempts }`; `ProblemSetRankingResponse { problem_set_id, title, problem_ids, rankings }`
+- `ProblemsetSolversResponse { problem_set_id, solvers: Record<string, Array<{ user_id, username, display_name, attempts, last_ac_time }>> }`
 
 ### 3.6. State & function/hành động cụ thể (trong `App.tsx`)
 
@@ -173,8 +184,13 @@ Các script (trong `package.json`):
 - `sessionRestored`: chặn ghi cookie trước khi khôi phục xong trạng thái lúc mount (tránh ghi đè cookie bằng state rỗng).
 - `managementToken` / `managementUnlocked` / `mgmtPasswordInput` / `mgmtUnlockMsg` / `mgmtUnlocking`: khoá tab Management bằng mật khẩu host (token lưu `localStorage` key `local-oj-management-token`, kiểm tra lại bằng `GET /api/management/status` lúc mount).
 - `showFireworks`: bật/tắt pháo hoa chúc mừng (tự tắt sau 4.5s bằng `useEffect`).
-- `authUser` / `authLoading` / `authError` / `signingIn`: trạng thái phiên Google (gọi `GET /api/auth/me` lúc mount; xử lý `?auth_error=1` sau callback thất bại). `isAdmin = authUser?.role === "admin"` điều khiển hiển thị tab **Management / Admin**.
-- `adminUsers` / `adminUsersLoading` / `adminUsersMsg`: danh sách người dùng từ `GET /api/admin/users` và thông báo cập nhật role (xử lý `403`).
+- `authUser` / `authLoading` / `authError` / `signingIn`: trạng thái phiên Google (gọi `GET /api/auth/me` lúc mount; xử lý `?auth_error=1` sau callback thất bại). `isAdmin = authUser?.role === "admin"`, `isStaff = isAdmin || authUser?.role === "ta"` điều khiển hiển thị tab **Management / Admin** và các sub-tab staff.
+- `adminUsers` / `adminUsersLoading` / `adminUsersMsg`: danh sách người dùng từ `GET /api/admin/users` (có `username`, `submission_count`, `ac_count`) và thông báo cập nhật role (xử lý `403`).
+- `adminUserSearch` / `debouncedUserSearch` / `adminRoleFilter` / `filteredAdminUsers`: thanh tìm kiếm (debounce 300ms, case-insensitive theo `username`/`name`/`email`), dropdown role, bộ đếm `Showing X / Y users`, đồng bộ `?search=&role=` trên URL.
+- `announcements` / `manageAnnouncements` / `announcementsExpanded`; `announcementEditingId` / `announcementTitle` / `announcementContent` / `announcementPinned` / `announcementPublished` / `announcementMode` (`edit | split | preview`) / `announcementSaving` / `announcementMsg`: thông báo công khai & editor Markdown có tải file `.md`.
+- `staffSubs` / `staffSubsTotal` / `staffSubsPage` / `staffSubsPages` / `staffSubsLoading` / `staffSubsMsg` + bộ lọc `staffSubUsername` / `staffSubProblem` / `staffSubSet` / `staffSubVerdict` / `staffSubLanguage` / `staffSubMonth` / `staffSubOnlyAc`; `staffSubDetail` / `staffSubDetailLoading` / `staffSubSetSolvers`: danh sách, chi tiết code và AC theo bài của staff.
+- `rankingMonth` / `monthlyRanking` / `monthlyRankingLoading` / `monthlyRankingMsg`: bảng xếp hạng tháng (biểu đồ + bảng).
+- `psDetailTab` (`problem | ranking`), `psRanking` / `psRankingLoading` / `psRankingMsg`, `psSolvers`: tab Ranking trong problemset và danh sách người AC mỗi bài (staff).
 - `problems`: danh sách bài (`ProblemSummary[]`).
 - `selectedProblem`: bài đang chọn (`ProblemDetail | null`).
 - `expandedAssets`: map `url -> boolean`, quyết định asset ảnh/PDF nào đang mở preview (bấm "Xem/Ẩn" mới render).
@@ -217,7 +233,10 @@ Các script (trong `package.json`):
 - `handleManagementUnlock()`: `POST /api/management/unlock` với `{ password }`; lưu token trả về vào `localStorage`, verify bằng `GET /api/management/status`, và nạp lại `GET /api/problemsets/manage` với header `X-Management-Token`.
 - `handleManagementLock()` / `mgmtFetch()`: xoá token, đưa tab Management về màn hình nhập mật khẩu; mọi request quản lý đều đi qua `mgmtFetch()` để gắn `credentials: "include"` + `X-Management-Token`, tự khoá khi `401` (nếu không phải admin) và hiện banner `403 Forbidden`.
 - `handleGoogleSignIn()` / `handleLogout()`: chuyển tới `/api/auth/google/login` hoặc gọi `POST /api/auth/logout` (đồng thời về tab Gym nếu đang ở Management); `handleCodeSubmit()` / `fetchSubmissions()` / `fetchSubmissionDetail()` xử lý `401` bằng banner yêu cầu đăng nhập lại.
-- `loadAdminUsers()` / `handleChangeUserRole()`: tải `GET /api/admin/users` và gọi `PATCH /api/admin/users/{id}/role` (disabled với chính mình để tránh tự gỡ admin; xử lý `403`).
+- `loadAdminUsers()` / `handleChangeUserRole()`: tải `GET /api/admin/users` và gọi `PATCH /api/admin/users/{id}/role` (chỉ `admin` đổi được, disabled với chính mình để tránh tự gỡ admin; xử lý `403`); `handleViewUserSubmissions(user)` chuyển sang tab **Submissions** với `username` điền sẵn.
+- `loadAnnouncements()` / `loadManageAnnouncements()` / `handleSaveAnnouncement()` / `handleDeleteAnnouncement()` / `handleLoadAnnouncementMd()`: CRUD thông báo qua `/api/announcements` và `/api/management/announcements`, tải nội dung từ file `.md` vào editor.
+- `loadStaffSubmissions(page)` / `handleOpenStaffSubmissionCode(rec)` / `staffSubmissionQuery(page)` / `staffDownloadUrl(path, params)`: lọc phân trang staff submissions, mở modal `CodeViewer`, tạo URL tải `.txt` / ZIP (sanitize query).
+- `loadMonthlyRanking()` / `loadPsRanking()`: tải bảng xếp hạng tháng và bảng xếp hạng problemset (kèm `/api/management/problemsets/{id}/solvers` nếu `isStaff`).
 
 #### Hiển thị kết quả
 - Banner chúc mừng + pháo hoa khi `overall === "AC"`.
@@ -228,13 +247,16 @@ Các script (trong `package.json`):
   - nút **"Chi tiết"** mở modal đầy đủ (có thể ẩn/hiện code, nạp code vào editor).
 
 #### Layout theo tab
+- **Announcements (công khai)**: ngay dưới thanh **Gym / Management**, hiện danh sách thông báo đã đăng (pinned trước, sau đó mới nhất), có tiêu đề, badge 📌 Đã ghim, tác giả + thời gian, nội dung Markdown đã sanitize; có nút Ẩn/Hiện.
 - **Gym** (2 bước):
   1. **Problemsets Lobby**: hiển thị danh sách problemset trước khi vào bài tập (lọc theo tên/tag, status `Not yet / Start / On going / End time`, hiển thị ngày giờ, end time, tags, trạng thái khoá mật khẩu, số bài). Status được backend tính tự động theo lịch; problemset đã `End time` và có mật khẩu luôn hiện 🔒 và bắt nhập lại mật khẩu (dù đã mở trước đó). Nếu có bài tập chưa gán vào problemset nào sẽ có thẻ **"Bài tập khác (chưa thuộc problemset)"** để truy cập ngay.
-  2. **Workspace trong Problemset**: thanh breadcrumb phía trên (**Quay lại Problemsets**, thông tin problemset, badge "Đã mở lại sau khi end" nếu vừa nhập lại mật khẩu, nút **Khoá lại** nếu có mật khẩu); cột trái danh sách bài trong problemset; cột phải đề bài (kèm ảnh/PDF dạng bấm "Xem"), sample, Code Place, kết quả, Submissions (problemset cũ hiện bình thường; submission của problemset hiện tại bị ẩn tới khi có AC — xem 4.8).
-- **Management / Admin** (chỉ hiện khi `authUser.role === "admin"`, 3 sub-tab):
-  - **Problemsets**: cột trái form tạo problemset mới (title, id tuỳ chọn, ngày & giờ bắt đầu, end time tuỳ chọn, tags phân cách dấu phẩy, status, password tuỳ chọn, chọn bài tập); cột phải danh sách problemset để chỉnh sửa thông tin, gán/bỏ bài tập, đổi/xoá mật khẩu, hoặc xoá problemset (không xoá bài gốc).
-  - **Problems**: cột trái form "Thêm bài mới" (có dropdown gán vào Problemset tuỳ chọn); cột phải "Quản lý bài tập" (chọn bài, chỉnh sửa tiêu đề/đề, upload thêm/thay thế test, thêm ảnh/PDF).
-  - **Users**: bảng danh sách người dùng (`GET /api/admin/users`) kèm dropdown đổi `role` (`user` / `ta` / `admin`) qua `PATCH /api/admin/users/{id}/role`; dropdown của chính admin hiện bị disable để tránh tự gỡ quyền.
+  2. **Workspace trong Problemset**: thanh breadcrumb phía trên (**Quay lại Problemsets**, thông tin problemset, badge "Đã mở lại sau khi end" nếu vừa nhập lại mật khẩu, nút **Khoá lại** nếu có mật khẩu); 2 sub-tab **Bài tập** / **🏆 Ranking**; cột trái danh sách bài (dấu ✓ màu xanh cạnh bài đã AC); cột phải đề bài (kèm ảnh/PDF dạng bấm "Xem"), sample, Code Place, kết quả, Submissions (problemset cũ hiện bình thường; submission của problemset hiện tại bị ẩn tới khi có AC — xem 4.8). Tab **Ranking** hiển thị bảng tổng hợp theo `solved_count` rồi `last_ac_time` với ô trạng thái `AC`/`ATTEMPTED`/`UNSOLVED` cho từng bài, số lần nộp; với `admin`/`ta` có thêm ô **Ai đã AC mỗi bài** và nút **Tải submission ZIP**.
+- **Management / Admin** (hiện khi `authUser.role` là `admin` hoặc `ta`; 6 sub-tab):
+  - **Problemsets** / **Problems**: như cũ (chỉ `admin` hoặc management token mới thao tác được).
+  - **Users** (chỉ `admin`): toolbar tìm kiếm rộng (🔍 + nút ✕ xoá, debounce 300ms, khớp `username`/`name`/`email`), dropdown lọc role, bộ đếm `Showing X / Y users`; bảng có `overflow-x-auto`, cột User `min-w-[280px]` với avatar tròn (ảnh Google hoặc initials) + 2 dòng (tên đậm + `@username` mono; email mờ), badge màu theo role + dropdown đổi role (`PATCH`, disable với chính mình), cột `Submissions / AC`, nút **Xem submissions** nhảy sang tab Submissions lọc sẵn theo user, empty state khi không khớp.
+  - **Announcements** (`admin`/`ta`): form tiêu đề, checkbox Ghim/Đăng, nút tải file `.md`, chế độ **Soạn / Chia đôi / Xem trước** (editor + live preview Markdown sanitize), danh sách thông báo (kể cả bản nháp) với nút Sửa / Xoá.
+  - **Submissions** (`admin`/`ta`): bộ lọc `username/user_id`, `problem_id`, `problem_set_id`, `verdict`, `language`, `month` (`YYYY-MM`), phân trang; bảng có nút **Xem code** (modal `CodeViewer`), **Tải .txt** từng submission; thanh **Chỉ AC** + **Tải ZIP** (`submission_problem_set.zip`); khối **Người đã AC theo bài**.
+  - **Monthly Ranking** (`admin`/`ta`): chọn tháng `YYYY-MM`, biểu đồ cột `recharts` **Total Submissions vs AC**, bảng thống kê `total_submissions`, `total_ac`, `unique_ac_problems`.
 
 ### 3.7. Code Editor Features (spec / hiện trạng)
 
@@ -281,7 +303,8 @@ Các script (trong `package.json`):
 - **Template engine**: Jinja2 (dùng cho UI cũ ở `templates/index.html`).
 - **Upload file**: `python-multipart` (cần cho `UploadFile`/form).
 - **Chấm bài**: dùng `subprocess` để gọi trình biên dịch/chạy (`CPP_COMPILER_CMD`, `C_COMPILER_CMD`, `python3`); tự nhận diện compiler hỗ trợ `<bits/stdc++.h>` (xem mục 4.10).
-- **Lưu trữ**: filesystem (`oj_data/` cho bài/test/submissions/problemsets) + **SQLite** (`oj_data/users.db` cho hồ sơ người dùng Google).
+- **Lưu trữ**: filesystem (`oj_data/` cho bài/test/submissions/problemsets) + **SQLite** (`oj_data/users.db` cho hồ sơ người dùng Google và bảng `announcements`). Export ZIP tạo hoàn toàn trong `io.BytesIO` (không ghi file tạm ra đĩa).
+- **Markdown & thống kê**: quét JSON submission trên đĩa một lượt cho các endpoint staff/ranking (`_load_staff_submission_records`, `_distinct_ac_problem_ids_for_scope`, `_problemset_ranking_data`); `_safe_export_segment` / `_safe_zip_entry` chặn path traversal cho mọi tên file export.
 - **Xác thực**: `google-auth` (`id_token.verify_oauth2_token`), `PyJWT` (ký/kiểm tra session JWT), `requests` (đổi authorization code với Google OAuth 2.0 token endpoint).
 
 > Biến môi trường cấu hình (đọc **duy nhất** từ `.env`/environment, không hardcode secret; xem `.env.example` và `docker-compose.yml`):
@@ -374,7 +397,7 @@ Khi upload ZIP:
 
 | Endpoint | Mô tả |
 | --- | --- |
-| `GET /api/admin/users` | `Depends(require_admin)` → `403` nếu không phải admin; trả `{ users: [...] }` với `id, email, name, picture, role, created_at, last_login`. |
+| `GET /api/admin/users` | `Depends(require_admin)` → `403` nếu không phải admin; trả `{ users: [...] }` với `id, username, email, name, picture, role, created_at, last_login, submission_count, ac_count` (2 số cuối tính từ toàn bộ submission trên đĩa, phục vụ cột **Submissions / AC**). |
 | `PATCH /api/admin/users/{user_id}/role` | Body `{ "role": "user" \| "ta" \| "admin" }`. Cập nhật role, trả `{ user }`. Role không hợp lệ → `400`; tự gỡ quyền `admin` của chính mình → `400`; user không tồn tại → `404`; không phải admin → `403`. |
 
 **Xác minh ID token (`_verify_google_id_token`)**: gọi `google.oauth2.id_token.verify_oauth2_token(raw_id_token, google_requests.Request(), audience=GOOGLE_CLIENT_ID)` (kiểm tra chữ ký RSA với Google JWKS, `exp`, `aud`, `iss`), sau đó kiểm tra thêm `iss ∈ {accounts.google.com, https://accounts.google.com}`, `aud == GOOGLE_CLIENT_ID` và `email_verified is True`. Chỉ lưu hồ sơ khi hợp lệ.
@@ -383,11 +406,14 @@ Khi upload ZIP:
 
 **Bảng `users` trong `oj_data/users.db`** (SQLite, tự tạo lúc import app): `id`, `google_sub` (UNIQUE), `email`, `email_verified`, `name`, `picture`, `role` (`user` mặc định / `ta` / `admin`), `created_at`, `last_login`. `init_users_db()` tự migration DB cũ chưa có cột `role` (`ALTER TABLE ... ADD COLUMN role TEXT NOT NULL DEFAULT 'user'`) và chuẩn hoá giá trị không hợp lệ về `user`. Lần đăng nhập đầu tạo bản ghi; các lần sau cập nhật `name`/`picture`/`email` và `last_login`. Nếu `email` (đã `email_verified`) nằm trong `ADMIN_EMAILS` thì tự động promote `role = 'admin'` (không tự demote nếu email bị xoá khỏi danh sách).
 
+**Bảng `announcements` trong `oj_data/users.db`** (SQLite, tự `CREATE TABLE IF NOT EXISTS` lúc import/startup — **không cần migration thủ công**, không dùng file JSON riêng): `id` (INTEGER PRIMARY KEY AUTOINCREMENT), `title`, `content_md` (TEXT, Markdown), `is_pinned` (bool, mặc định `False`), `is_published` (bool, mặc định `True`), `author_id` (FK `users.id`, nullable), `created_at`, `updated_at`. Truy vấn công khai lọc `is_published = 1`, sắp xếp `is_pinned DESC, created_at DESC`; staff xem cả bản nháp.
+
 **Dependency bảo vệ & RBAC**:
 - `get_current_user`: đọc cookie, giải mã JWT, tra user trong DB; thiếu/sai/hết hạn → `401 Unauthorized`. Dùng cho `POST /api/submit`, `GET /api/problems/{problem_id}/submissions`, `GET /api/problems/{problem_id}/submissions/{submission_id}`.
 - `require_roles(*allowed_roles)`: factory trả dependency kiểm tra `_normalize_role(user) ∈ allowed_roles`, sai → `403 Forbidden`. Có sẵn `require_admin` (`admin`) và `require_staff` (`ta`, `admin`).
 - `require_admin_or_management`: dùng cho mọi endpoint quản lý — chấp nhận Google session có `role = admin` **hoặc** token `X-Management-Token` hợp lệ (tương thích mật khẩu Management cũ); nếu đã đăng nhập Google nhưng role không phải `admin` → `403` ngay cả khi có `X-Management-Token`.
 - Mỗi submission lưu thêm `user_id`, `user_email` (từ session, không nhận từ client).
+- **Username**: `_username_for_user()` suy từ phần local của email Google (chuẩn hoá ký tự, fallback `name` / `user_{id}`) và đưa vào `_public_user()` cùng mọi bản ghi staff/ranking/export; dùng để hiển thị `@username` và đặt tên file tải về.
 
 **Cách ly dữ liệu submission (user privacy)**: với `role = "user"`, mọi thao tác đọc submission đều lọc theo chủ sở hữu (`_submission_belongs_to_user`: `user_id == user["id"]` hoặc `user_email == user["email"]`); submission legacy không có `user_id`/email khớp bị ẩn. Gọi thẳng `GET .../submissions/{id}` của user khác → `403 Forbidden`. `review_lock_state` và `current_scope_has_ac` cũng chỉ tính trên submission của đúng user hiện tại. **`admin` và `ta`** được xem mọi submission (kể cả legacy) và không bị khoá AC theo scope; `ta` không có quyền quản lý bài/problemset/user. Xem mục 4.8.
 
@@ -519,6 +545,34 @@ Body: `{ "problem_id", "problemset_id" (tuỳ chọn), "language", "code", "time
 - Submission ở **problemset khác** (cũ) của chính user luôn đọc được bình thường.
 - Submission thuộc **problemset hiện tại** chỉ đọc được khi đã có ≥ 1 AC trong scope đó của chính user; nếu chưa có thì trả **404** (kể cả biết `submission_id`). Điều này chặn việc bypass ẩn bằng cách gọi thẳng API chi tiết.
 
+#### Announcements endpoints (SQLite)
+
+| Endpoint | Quyền | Mô tả |
+| --- | --- | --- |
+| `GET /api/announcements` | public | Trả `{ announcements }` chỉ những bài `is_published = true`, sắp xếp pinned trước rồi `created_at` mới nhất trước; có `author_name`. |
+| `GET /api/management/announcements` | `require_staff` | Trả toàn bộ (kể cả nháp), sắp xếp pinned trước. `user` → `403`. |
+| `POST /api/management/announcements` | `require_staff` | Body `{ title, content_md, is_pinned?, is_published? }` → `201 { announcement }`; `author_id` lấy từ session, tiêu đề trống → `400`. |
+| `PUT /api/management/announcements/{id}` | `require_staff` | Cập nhật từng phần (`title`, `content_md`, `is_pinned`, `is_published`), cập nhật `updated_at`; không thấy → `404`. |
+| `DELETE /api/management/announcements/{id}` | `require_staff` | Xoá thông báo, trả `{ ok: true, id }`; không thấy → `404`. |
+
+#### Staff submissions, rankings & exports (`admin`/`ta`, `user` → `403`)
+
+| Endpoint | Mô tả |
+| --- | --- |
+| `GET /api/management/submissions` | `Depends(require_staff)`. Lọc `username` (khớp_username/email), `user_id`, `problem_id`, `problem_set_id`, `verdict`, `language`, `month` (`YYYY-MM`), phân trang `page` (mặc định 1), `page_size` (mặc định 50, tối đa 200). Trả `{ submissions, total, page, page_size, total_pages }`; mỗi record có `id, problem_id, problemset_id, language, overall, created_at, created_at_iso, month, user_id, user_email, username, display_name` (**không** kèm `code`). |
+| `GET /api/management/submissions/{submission_id}` | `?problem_id=` tuỳ chọn (phân biệt id trùng giữa các bài). Trả `{ submission }` kèm `code` để xem trong modal staff. |
+| `GET /api/management/submissions/{submission_id}/download` | `?problem_id=` tuỳ chọn. Trả `Content-Type: text/plain; charset=utf-8` + `Content-Disposition: attachment; filename="{username}_{verdict}_{submission_id}.txt"`, nội dung gồm header `Problem`, `Verdict`, `Language`, `Submitted At` rồi code. Tên file đi qua `_safe_export_segment`. |
+| `GET /api/management/submissions/export-zip` | Lọc `problem_set_id`, `problem_id`, `month` (`YYYY-MM`), `only_ac: bool = False`. Đóng gói **trong bộ nhớ** (`io.BytesIO` + `zipfile`) thành `submission_problem_set.zip`, entry `{problem_id}/{username}_{verdict}_{submission_id}.txt` qua `_safe_zip_entry` (chặn `..`, `/` tuyệt đối, ký tự lạ). |
+| `GET /api/management/rankings/monthly?month=YYYY-MM` | Mặc định tháng hiện tại (UTC); sai định dạng → `400`. Tổng hợp theo user: `total_submissions`, `total_ac`, `unique_ac_problems`, sắp xếp giảm dần theo `total_submissions` (rồi `total_ac`, `unique_ac_problems`, `username`). Trả `{ month, rankings: [{ rank, ... }] }`. |
+| `GET /api/management/problemsets/{set_id}/solvers` | Trả `{ problem_set_id, solvers: { problem_id: [{ user_id, username, display_name, attempts, last_ac_time }] } }` cho mỗi bài trong problemset (chỉ AC). |
+
+#### Problem-set ranking & dấu ✓ đã AC
+
+| Endpoint | Quyền | Mô tả |
+| --- | --- | --- |
+| `GET /api/problem-sets/{set_id}/ranking` (alias `/api/problemsets/{ps_id}/ranking`) | `get_current_user` (mọi user đã đăng nhập, **không** bị khoá mật khẩu problemset) | Chỉ trả **dữ liệu tổng hợp** (`problem_set_id`, `title`, `problem_ids`, `rankings`): `rank`, `user_id`, `username`, `display_name`, `solved_count`, `total_submissions`, `last_ac_time`, `statuses` (`AC`/`ATTEMPTED`/`UNSOLVED` từng bài), `attempts`. Sắp xếp `solved_count` giảm dần rồi `last_ac_time` sớm nhất trước. **Không bao giờ** trả `source_code` hay submission của user khác cho `role = user`. |
+| `GET /api/problemsets/{ps_id}` | public (mở khoá như cũ) | Khi problemset mở, gắn `is_solved: bool` cho từng `ProblemSummary` bằng **1 lượt quét** `_distinct_ac_problem_ids_for_scope()` trên submission của **current user** trong scope đó (`AC` → `True` vĩnh viễn, kể cả sau lần WA mới hơn). Dùng để hiện dấu ✓ xanh cạnh tên bài. |
+
 ### 4.6. Cách backend chấm input/output (chi tiết)
 
 #### Chuẩn bị test
@@ -619,10 +673,10 @@ Khoá mật khẩu sau khi end:
 - Semanticaphore được tạo theo event loop hiện tại (`_get_judge_semaphore()`) để tránh lỗi khi reload/restart uvicorn.
 
 #### Khoá Management / Admin (RBAC + tương thích mật khẩu host)
-- **Cách mới (RBAC)**: tab **Management / Admin** chỉ hiển thị khi user Google có `role = admin` (email trong `ADMIN_EMAILS`), **không cần nhập mật khẩu Management**. Backend dùng `require_admin` cho `/api/admin/*` và `require_admin_or_management` cho mọi endpoint quản lý bài/problemset.
+- **Cách mới (RBAC)**: tab **Management / Admin** hiển thị với `role = admin` hoặc `ta` (email admin trong `ADMIN_EMAILS`), **không cần nhập mật khẩu Management**. Backend dùng `require_admin` cho `/api/admin/*`, `require_staff` cho thông báo/submissions/rankings/export và `require_admin_or_management` cho mọi endpoint quản lý bài/problemset.
 - **Cách cũ (vẫn giữ tương thích)**: nếu chưa đăng nhập Google admin, có thể mở khoá bằng mật khẩu host → token `X-Management-Token` (lưu `localStorage`, TTL 7 ngày). Tuy nhiên **user đã đăng nhập Google mà không phải admin luôn nhận `403`** kể cả khi có token này.
 - Backend: `require_management` kiểm tra `X-Management-Token` trong `MANAGEMENT_TOKENS`; `require_admin_or_management` ưu tiên Google session `admin`, fallback sang `require_management`.
-- Vai trò: `user` (mặc định, chỉ submission của mình) · `ta` (xem mọi submission, không quản lý) · `admin` (toàn quyền quản lý bài/problemset/users). Role đổi qua `PATCH /api/admin/users/{id}/role` hoặc tự promote từ `ADMIN_EMAILS` khi đăng nhập; không thể tự gỡ `admin` của chính mình.
+- Vai trò: `user` (mặc định, chỉ submission của mình + ranking tổng hợp problemset) · `ta` (xem mọi submission, quản lý thông báo, rankings/export; không quản lý bài/problemset/users) · `admin` (toàn quyền). Role đổi qua `PATCH /api/admin/users/{id}/role` hoặc tự promote từ `ADMIN_EMAILS` khi đăng nhập; không thể tự gỡ `admin` của chính mình.
 - Mật khẩu: ưu tiên biến môi trường `MANAGEMENT_PASSWORD`; nếu không có thì tự sinh lần đầu, ghi vào `local-oj/oj_data/management_password.txt` (quyền `0600`, gitignored) và in ra log khi khởi động. Muốn đổi mật khẩu: đặt `MANAGEMENT_PASSWORD` rồi restart (token cũ tự vô hiệu).
 - **Vì sao phải nhập mật khẩu Management?** Đây là yêu cầu bảo vệ: chỉ host mới được thêm/sửa bài, upload test/ảnh/PDF và chỉnh problemset; học sinh chỉ dùng tab Gym (đọc đề, submit, xem lịch sử). Mật khẩu `Y8ZGDuF04_VG` đã được tự sinh lần đầu khi import `app.py` và lưu tại `local-oj/oj_data/management_password.txt`. Nếu muốn dùng mật khẩu dễ nhớ: `MANAGEMENT_PASSWORD=my-secret ./run.sh`, hoặc xoá file `management_password.txt` rồi restart để tạo mật khẩu mới (được in ra terminal).
 - **Lỗi `405 Method Not Allowed` khi đăng nhập Management**: không phải sai mật khẩu — process uvicorn **cũ** vẫn còn chạy trên cổng 8000 (chưa có `POST /api/management/unlock`, nên FastAPI trả `405`/`404` từ route fallback). Cách xử lý: dừng process cũ (`Ctrl+C` hoặc `kill <PID>` từ `lsof -i :8000`) rồi chạy lại `./run.sh`. Từ bản fix này, UI hiển thị riêng thông báo "Backend chưa được khởi động lại (405/404)" thay vì báo "Sai mật khẩu", và `run.sh` cảnh báo sớm nếu cổng 8000 đã có process.
@@ -684,6 +738,7 @@ Khoá mật khẩu sau khi end:
 - **Cookie phiên**: `local-oj-session` chỉ lưu trạng thái UI + token mở khoá ở phía browser (7 ngày, `SameSite=Lax`); token vẫn nằm trong memory backend nên restart backend phải nhập lại mật khẩu. Problemset đã end tự động vô hiệu token cũ dù cookie còn.
 - **Cookie đăng nhập Google**: `oj_session` (JWT, `HttpOnly; Secure; SameSite=Lax`, mặc định 7 ngày) khác với `local-oj-session` (chỉ trạng thái UI). Đăng nhập là bắt buộc để nộp bài/xem submissions; JWT ký bằng `JWT_SECRET_KEY` nên **không đổi secret khi đang có người dùng đăng nhập** (sẽ làm hết hạn tất cả session).
 - **RBAC & `ADMIN_EMAILS`**: role được lưu trong `users.db` (`user`/`ta`/`admin`); email trong `ADMIN_EMAILS` được tự promote lên `admin` mỗi lần đăng nhập Google (không tự demote nếu xoá khỏi `.env`, phải đổi bằng tab **Users** hoặc `PATCH /api/admin/users/{id}/role`). Admin không thể tự gỡ quyền admin của chính mình. Mật khẩu Management (`X-Management-Token`) vẫn hoạt động cho API/client cũ, nhưng user đã đăng nhập Google mà không phải `admin` thì bị `403` ngay cả khi có token này.
+- **Announcements & staff exports**: bảng `announcements` tự tạo trong `users.db` khi khởi động backend (không cần lệnh migration tay); chỉ `admin`/`ta` mới CRUD thông báo, xem mọi submission, tải `.txt`/ZIP và xem bảng xếp hạng tháng (`user` → `403`). Public ranking của problemset chỉ lấy dữ liệu tổng hợp, không lộ code/submission của người khác. Export ZIP nằm hoàn toàn trong RAM nên tránh ghi file tạm ra đĩa. Sau khi cập nhật frontend, chạy `./run.sh` (hoặc `npm --prefix local-oj-ui run build`) để rebuild `local-oj-ui/dist` rồi restart uvicorn.
 - **CI/CD & dữ liệu server**: `.github/workflows/deploy.yml` chỉ `git pull` + `sudo systemctl restart local-oj`; `.env`, `local-oj/oj_data/users.db`, bài/test/submissions đều nằm ngoài git (gitignored) nên không bị ghi đè khi deploy. Luôn cài `requirements.txt` mới trước/sau khi restart nếu chạy trực tiếp bằng systemd.
 - **HTTPS bắt buộc trên production**: `FRONTEND_BASE_URL=https://khanhhaoj.dev` → cookie tự bật `Secure`. Với dev HTTP cục bộ, cookie không được gắn `Secure` để browser vẫn lưu được; có thể ép bằng `AUTH_COOKIE_SECURE=true/false`.
 
@@ -1041,6 +1096,23 @@ Yêu cầu: phân quyền `user` / `ta` / `admin`, tự promote admin từ `.env
   - Submission isolation (mục 25) có ngoại lệ có kiểm soát: `admin`/`ta` xem được mọi submission kể cả legacy và không bị khoá scope AC; `ta` không có quyền quản lý.
 - **Frontend `local-oj-ui`**: `UserRole` + `AuthUser.role`; tab **Management / Admin** chỉ hiện khi `authUser.role === "admin"`, không cần nhập mật khẩu; sub-tab **Users** với bảng user + dropdown đổi role (`PATCH`); `mgmtFetch` gửi `credentials: "include"` và xử lý `403` bằng banner; disable dropdown của chính admin; badge role trên topbar; i18n VI/EN/繁中 + CSS.
 - **Kiểm tra**: `python3 -m py_compile local-oj/app.py`, `npm --prefix local-oj-ui run build`, `npm --prefix local-oj-ui run lint` đều pass (0 warning); test uvicorn với `DATA_DIR` tạm, `ADMIN_EMAILS=ADMIN@Example.com,...`: migration DB cũ → `role='user'`, auto-promote admin (không phân biệt hoa/thường, chỉ khi verified email), `/api/auth/me` có `role`, user thường `403` trên mọi endpoint quản lý & `/api/admin/*` (kể cả có management token), admin `200` và promote/demote được user khác nhưng tự demote → `400`, `ta` xem được mọi submission nhưng `403` khi quản lý, token Management legacy vẫn hoạt động khi không có Google session. Dữ liệu thật trong `local-oj/oj_data/` không bị đụng.
+
+### 27) Announcements, quản lý submissions/rankings/export & nâng cấp UI
+
+Yêu cầu: thông báo Markdown lưu SQLite, staff (`admin`/`ta`) xem/lọc/tải submissions và bảng xếp hạng tháng, public problem-set ranking + dấu ✓ bài đã AC, nâng cấp bảng Management > Users.
+
+- **Packages mới (`local-oj-ui`)**: `react-markdown`, `remark-gfm`, `rehype-sanitize`, `recharts` (cập nhật `package.json` / `package-lock.json`; backend không thêm dependency).
+- **Backend `local-oj/app.py`**:
+  - Bảng `announcements` (`id`, `title`, `content_md`, `is_pinned`, `is_published`, `author_id`, `created_at`, `updated_at`) trong `users.db`, tự tạo bởi `init_users_db()` (**không cần migration tay**); helper `list_announcements` / `create_announcement` / `update_announcement` / `delete_announcement`; public `/api/announcements` (published, pinned trước) và CRUD `/api/management/announcements*` (`require_staff`).
+  - `_username_for_user()` suy username từ email local-part, đưa vào `_public_user` và mọi bản ghi staff/ranking/export; `GET /api/admin/users` bổ sung `username`, `submission_count`, `ac_count`.
+  - Quét JSON submission một lượt (`_load_staff_submission_records`, `_distinct_ac_problem_ids_for_scope`, `_problemset_ranking_data`) phục vụ `/api/management/submissions`, `/api/management/submissions/{id}`, `.../download`, `.../export-zip`, `/api/management/rankings/monthly`, `/api/management/problemsets/{id}/solvers`, `/api/problem-sets/{id}/ranking` (+ alias `/api/problemsets/{id}/ranking`) và `is_solved` trong `GET /api/problemsets/{ps_id}`.
+  - Export `.txt` / ZIP tạo trong `io.BytesIO` (không file tạm), sanitize mọi tên file/đường dẫn (`_safe_export_segment`, `_safe_zip_entry`); mọi endpoint staff dùng `require_staff` → `user` nhận `403`, per-user submission isolation và Google OAuth/RBAC giữ nguyên.
+- **Frontend `local-oj-ui`**:
+  - `src/Markdown.tsx` (mới): `react-markdown` + `remark-gfm` + `rehype-sanitize` (default schema) chống XSS; `src/types.ts`, `src/i18n.ts` (vi/en/zh-TW), `src/App.css` (dark/light) cập nhật đầy đủ.
+  - `src/App.tsx`: `isStaff` mở tab **Management / Admin** cho `admin`/`ta` (Users vẫn admin-only), khối **Announcements** dưới nav, sub-tab **Announcements** (editor Soạn/Chia đôi/Xem trước + tải `.md`), **Submissions** (bộ lọc, phân trang, modal `CodeViewer`, tải `.txt`/ZIP với **Chỉ AC**, AC theo bài), **Monthly Ranking** (chọn `YYYY-MM`, biểu đồ `recharts` + bảng); Gym thêm dấu ✓ bài đã AC và tab **Ranking** (bảng tổng hợp, staff xem solvers + tải ZIP).
+  - Users: toolbar search rộng `flex-1 min-w-[260px]` (🔍, ✕, debounce 300ms, đồng bộ `?search=&role=`), dropdown role + bộ đếm, bảng `overflow-x-auto` cột User `min-w-[280px]` avatar/initials + 2 dòng, badge màu + dropdown đổi role (admin-only), cột `Submissions / AC`, nút nhảy sang Submissions lọc theo user, empty state.
+- **Migration**: không cần chạy lệnh SQL/ZIP tay; khởi động backend (`./run.sh`) sẽ tự tạo bảng `announcements` trong `local-oj/oj_data/users.db`. Rebuild frontend: `npm --prefix local-oj-ui run build`.
+- **Kiểm tra**: `local-oj/.venv/bin/python -m py_compile local-oj/app.py`, `npm --prefix local-oj-ui run build`, `npm --prefix local-oj-ui run lint` (0 warning/0 error) đều pass; smoke test uvicorn với `DATA_DIR` tạm xác nhận CRUD/ghim/đăng thông báo, `403` cho `user`, lọc submissions, chi tiết code, tải `.txt`, export ZIP (chỉ AC, entry an toàn), monthly ranking, problem-set ranking không lộ code, `is_solved`, solvers và stats trong `/api/admin/users`.
 
 ### problem_meet
 

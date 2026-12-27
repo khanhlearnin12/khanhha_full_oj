@@ -1,24 +1,43 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
+import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Legend,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from "recharts";
 import "./App.css";
 import BackgroundSlideshow from "./BackgroundSlideshow";
 import CodeEditor from "./CodeEditor";
 import CodeViewer from "./CodeViewer";
 import Fireworks from "./Fireworks";
+import Markdown from "./Markdown";
 import Snow from "./Snow";
 import type {
+  Announcement,
   AuthUser,
   BulkImportResponse,
-  UserRole,
-  Language,
+  ManagementUser,
+  MonthlyRankingResponse,
   ProblemDetail,
+  ProblemSetRankingResponse,
   ProblemSummary,
   ProblemsetDetail,
+  ProblemsetSolversResponse,
   ProblemsetStatus,
   ProblemsetSummary,
+  StaffSubmission,
+  StaffSubmissionListResponse,
   SubmissionDetail,
   SubmissionListResponse,
-  SubmissionSummary,
   SubmissionResponse,
+  SubmissionSummary,
+  UserRole,
+  Language,
+  Verdict,
 } from "./types";
 import { formatDate, getInitialLocale, LOCALE_LABELS, t, type Locale } from "./i18n";
 
@@ -140,7 +159,33 @@ if __name__ == "__main__":
 
 type Theme = "light" | "dark";
 type ViewMode = "gym" | "management";
-type MgmtTab = "problemsets" | "problems" | "users";
+type MgmtTab =
+  | "problemsets"
+  | "problems"
+  | "users"
+  | "announcements"
+  | "submissions"
+  | "rankings";
+type PsDetailTab = "problem" | "ranking";
+type AnnouncementEditorMode = "edit" | "preview" | "split";
+
+function getInitials(name: string, email: string): string {
+  const src = (name || email || "?").trim();
+  const parts = src.split(/[\s@._-]+/).filter(Boolean);
+  if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
+  return src.slice(0, 2).toUpperCase() || "?";
+}
+
+function staffDownloadUrl(path: string, params: Record<string, string | number | boolean>): string {
+  const qs = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value === "" || value === false || value === undefined || value === null) continue;
+    qs.set(key, String(value));
+  }
+  const query = qs.toString();
+  return `${path}${query ? `?${query}` : ""}`;
+}
+
 
 function getInitialTheme(): Theme {
   const saved = localStorage.getItem("local-oj-theme");
@@ -202,6 +247,8 @@ export default function App() {
   };
 
   const isAdmin = authUser?.role === "admin";
+  const isStaff = isAdmin || authUser?.role === "ta";
+  const [psDetailTab, setPsDetailTab] = useState<PsDetailTab>("problem");
 
   const handleLogout = async () => {
     setAuthError(null);
@@ -209,6 +256,7 @@ export default function App() {
       await fetch("/api/auth/logout", { method: "POST", credentials: "include" });
     } finally {
       setAuthUser(null);
+      setPsDetailTab("problem");
       if (view === "management") setView("gym");
     }
   };
@@ -281,8 +329,51 @@ export default function App() {
     return res;
   };
 
+  // Announcements (public + management)
+  const [announcements, setAnnouncements] = useState<Announcement[]>([]);
+  const [manageAnnouncements, setManageAnnouncements] = useState<Announcement[]>([]);
+  const [announcementsExpanded, setAnnouncementsExpanded] = useState<boolean>(true);
+  const [announcementEditingId, setAnnouncementEditingId] = useState<number | null>(null);
+  const [announcementTitle, setAnnouncementTitle] = useState<string>("");
+  const [announcementContent, setAnnouncementContent] = useState<string>("");
+  const [announcementPinned, setAnnouncementPinned] = useState<boolean>(false);
+  const [announcementPublished, setAnnouncementPublished] = useState<boolean>(true);
+  const [announcementMode, setAnnouncementMode] = useState<AnnouncementEditorMode>("split");
+  const [announcementMsg, setAnnouncementMsg] = useState<{ text: string; isError: boolean } | null>(null);
+  const [announcementSaving, setAnnouncementSaving] = useState<boolean>(false);
+
+  // Staff submissions & exports
+  const [staffSubs, setStaffSubs] = useState<StaffSubmission[]>([]);
+  const [staffSubsTotal, setStaffSubsTotal] = useState<number>(0);
+  const [staffSubsPages, setStaffSubsPages] = useState<number>(1);
+  const [staffSubsPage, setStaffSubsPage] = useState<number>(1);
+  const [staffSubsLoading, setStaffSubsLoading] = useState<boolean>(false);
+  const [staffSubsMsg, setStaffSubsMsg] = useState<{ text: string; isError: boolean } | null>(null);
+  const [staffSubUsername, setStaffSubUsername] = useState<string>("");
+  const [staffSubProblem, setStaffSubProblem] = useState<string>("");
+  const [staffSubSet, setStaffSubSet] = useState<string>("");
+  const [staffSubVerdict, setStaffSubVerdict] = useState<string>("");
+  const [staffSubLanguage, setStaffSubLanguage] = useState<string>("");
+  const [staffSubMonth, setStaffSubMonth] = useState<string>("");
+  const [staffSubOnlyAc, setStaffSubOnlyAc] = useState<boolean>(false);
+  const [staffSubDetail, setStaffSubDetail] = useState<StaffSubmission | null>(null);
+  const [staffSubDetailLoading, setStaffSubDetailLoading] = useState<boolean>(false);
+  const [staffSubSetSolvers, setStaffSubSetSolvers] = useState<ProblemsetSolversResponse | null>(null);
+
+  // Monthly ranking
+  const [rankingMonth, setRankingMonth] = useState<string>(() => new Date().toISOString().slice(0, 7));
+  const [monthlyRanking, setMonthlyRanking] = useState<MonthlyRankingResponse | null>(null);
+  const [monthlyRankingLoading, setMonthlyRankingLoading] = useState<boolean>(false);
+  const [monthlyRankingMsg, setMonthlyRankingMsg] = useState<{ text: string; isError: boolean } | null>(null);
+
+  // Problem set ranking & solvers
+  const [psRanking, setPsRanking] = useState<ProblemSetRankingResponse | null>(null);
+  const [psRankingLoading, setPsRankingLoading] = useState<boolean>(false);
+  const [psSolvers, setPsSolvers] = useState<ProblemsetSolversResponse | null>(null);
+  const [psRankingMsg, setPsRankingMsg] = useState<{ text: string; isError: boolean } | null>(null);
+
   // Admin users & roles
-  const [adminUsers, setAdminUsers] = useState<AuthUser[]>([]);
+  const [adminUsers, setAdminUsers] = useState<ManagementUser[]>([]);
   const [adminUsersLoading, setAdminUsersLoading] = useState<boolean>(false);
   const [adminUsersMsg, setAdminUsersMsg] = useState<{ text: string; isError: boolean } | null>(null);
 
@@ -308,8 +399,8 @@ export default function App() {
     }
   };
 
-  const handleChangeUserRole = async (target: AuthUser, role: UserRole) => {
-    if (role === target.role) return;
+  const handleChangeUserRole = async (target: ManagementUser, role: UserRole) => {
+    if (!isAdmin || role === target.role) return;
     setAdminUsersMsg(null);
     try {
       const res = await mgmtFetch(`/api/admin/users/${target.id}/role`, {
@@ -334,6 +425,44 @@ export default function App() {
     }
   };
 
+  // Users toolbar: 300ms debounced search + role dropdown
+  const initialQuery = new URLSearchParams(window.location.search);
+  const [adminUserSearch, setAdminUserSearch] = useState<string>(() => initialQuery.get("search") || "");
+  const [debouncedUserSearch, setDebouncedUserSearch] = useState<string>(() => initialQuery.get("search") || "");
+  const [adminRoleFilter, setAdminRoleFilter] = useState<"all" | UserRole>(() => {
+    const role = initialQuery.get("role");
+    return role === "admin" || role === "ta" || role === "user" ? role : "all";
+  });
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedUserSearch(adminUserSearch), 300);
+    return () => window.clearTimeout(timer);
+  }, [adminUserSearch]);
+
+  const filteredAdminUsers = useMemo(() => {
+    const q = debouncedUserSearch.trim().toLowerCase();
+    return adminUsers.filter((u) => {
+      if (adminRoleFilter !== "all" && u.role !== adminRoleFilter) return false;
+      if (!q) return true;
+      return (
+        String(u.username || "").toLowerCase().includes(q)
+        || String(u.name || "").toLowerCase().includes(q)
+        || String(u.email || "").toLowerCase().includes(q)
+      );
+    });
+  }, [adminUsers, debouncedUserSearch, adminRoleFilter]);
+
+  useEffect(() => {
+    if (view !== "management" || mgmtTab !== "users") return;
+    const params = new URLSearchParams(window.location.search);
+    if (debouncedUserSearch) params.set("search", debouncedUserSearch);
+    else params.delete("search");
+    if (adminRoleFilter !== "all") params.set("role", adminRoleFilter);
+    else params.delete("role");
+    const query = params.toString();
+    window.history.replaceState({}, "", `${window.location.pathname}${query ? `?${query}` : ""}`);
+  }, [view, mgmtTab, debouncedUserSearch, adminRoleFilter]);
+
   useEffect(() => {
     if (isAdmin && view === "management" && mgmtTab === "users") {
       void Promise.resolve().then(() => loadAdminUsers());
@@ -341,11 +470,246 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isAdmin, view, mgmtTab]);
 
+  // --- Announcements CRUD ---
+  const loadAnnouncements = async () => {
+    try {
+      const res = await fetch("/api/announcements");
+      if (res.ok) {
+        const data = await res.json();
+        setAnnouncements(data.announcements || []);
+      }
+    } catch {
+      // ignore transient errors
+    }
+  };
+
+  const loadManageAnnouncements = async () => {
+    const res = await mgmtFetch("/api/management/announcements");
+    if (res.ok) {
+      const data = await res.json();
+      setManageAnnouncements(data.announcements || []);
+    }
+  };
+
+  const startNewAnnouncement = () => {
+    setAnnouncementEditingId(null);
+    setAnnouncementTitle("");
+    setAnnouncementContent("");
+    setAnnouncementPinned(false);
+    setAnnouncementPublished(true);
+    setAnnouncementMsg(null);
+  };
+
+  const startEditAnnouncement = (a: Announcement) => {
+    setAnnouncementEditingId(a.id);
+    setAnnouncementTitle(a.title);
+    setAnnouncementContent(a.content_md);
+    setAnnouncementPinned(a.is_pinned);
+    setAnnouncementPublished(a.is_published);
+    setAnnouncementMsg(null);
+  };
+
+  const handleLoadAnnouncementMd = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      setAnnouncementContent(text);
+      if (!announcementTitle.trim()) {
+        setAnnouncementTitle(file.name.replace(/\.md$/i, ""));
+      }
+      setAnnouncementMsg(null);
+    } catch {
+      setAnnouncementMsg({ text: t(locale, "announcementError"), isError: true });
+    } finally {
+      e.target.value = "";
+    }
+  };
+
+  const handleSaveAnnouncement = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    setAnnouncementSaving(true);
+    setAnnouncementMsg(null);
+    try {
+      const url = announcementEditingId
+        ? `/api/management/announcements/${announcementEditingId}`
+        : "/api/management/announcements";
+      const res = await mgmtFetch(url, {
+        method: announcementEditingId ? "PUT" : "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: announcementTitle.trim(),
+          content_md: announcementContent,
+          is_pinned: announcementPinned,
+          is_published: announcementPublished,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setAnnouncementMsg({ text: data.detail || t(locale, "announcementError"), isError: true });
+        return;
+      }
+      setAnnouncementMsg({ text: t(locale, "announcementSaved"), isError: false });
+      startNewAnnouncement();
+      await Promise.all([loadManageAnnouncements(), loadAnnouncements()]);
+    } catch {
+      setAnnouncementMsg({ text: t(locale, "announcementError"), isError: true });
+    } finally {
+      setAnnouncementSaving(false);
+    }
+  };
+
+  const handleDeleteAnnouncement = async (a: Announcement) => {
+    if (!window.confirm(t(locale, "announcementConfirmDelete", { title: a.title }))) return;
+    const res = await mgmtFetch(`/api/management/announcements/${a.id}`, { method: "DELETE" });
+    if (!res.ok) {
+      setAnnouncementMsg({ text: t(locale, "announcementError"), isError: true });
+      return;
+    }
+    if (announcementEditingId === a.id) startNewAnnouncement();
+    await Promise.all([loadManageAnnouncements(), loadAnnouncements()]);
+  };
+
+  useEffect(() => {
+    void Promise.resolve().then(() => loadAnnouncements());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // --- Staff submissions / rankings ---
+  const staffSubmissionQuery = (page: number): string => {
+    const params = new URLSearchParams();
+    if (staffSubUsername.trim()) params.set("username", staffSubUsername.trim());
+    if (staffSubProblem) params.set("problem_id", staffSubProblem);
+    if (staffSubSet) params.set("problem_set_id", staffSubSet);
+    if (staffSubVerdict) params.set("verdict", staffSubVerdict);
+    if (staffSubLanguage) params.set("language", staffSubLanguage);
+    if (staffSubMonth) params.set("month", staffSubMonth);
+    params.set("page", String(page));
+    params.set("page_size", "50");
+    return params.toString();
+  };
+
+  const loadStaffSubmissions = async (page: number = staffSubsPage) => {
+    setStaffSubsLoading(true);
+    setStaffSubsMsg(null);
+    try {
+      const res = await mgmtFetch(`/api/management/submissions?${staffSubmissionQuery(page)}`);
+      if (!res.ok) {
+        setStaffSubsMsg({ text: t(locale, "forbidden"), isError: true });
+        setStaffSubs([]);
+        return;
+      }
+      const data: StaffSubmissionListResponse = await res.json();
+      setStaffSubs(data.submissions || []);
+      setStaffSubsTotal(data.total || 0);
+      setStaffSubsPages(data.total_pages || 1);
+      setStaffSubsPage(data.page || page);
+      if (staffSubSet) {
+        const solversRes = await mgmtFetch(`/api/management/problemsets/${encodeURIComponent(staffSubSet)}/solvers`);
+        setStaffSubSetSolvers(solversRes.ok ? await solversRes.json() : null);
+      } else {
+        setStaffSubSetSolvers(null);
+      }
+    } catch {
+      setStaffSubsMsg({ text: t(locale, "forbidden"), isError: true });
+    } finally {
+      setStaffSubsLoading(false);
+    }
+  };
+
+  const handleOpenStaffSubmissionCode = async (rec: StaffSubmission) => {
+    setStaffSubDetailLoading(true);
+    setStaffSubDetail(null);
+    try {
+      const res = await mgmtFetch(
+        staffDownloadUrl(`/api/management/submissions/${encodeURIComponent(rec.id)}`, {
+          problem_id: rec.problem_id,
+        }),
+      );
+      if (!res.ok) {
+        setStaffSubsMsg({ text: t(locale, "forbidden"), isError: true });
+        return;
+      }
+      const data = await res.json();
+      setStaffSubDetail(data.submission || null);
+    } catch {
+      setStaffSubsMsg({ text: t(locale, "forbidden"), isError: true });
+    } finally {
+      setStaffSubDetailLoading(false);
+    }
+  };
+
+  const loadMonthlyRanking = async () => {
+    setMonthlyRankingLoading(true);
+    setMonthlyRankingMsg(null);
+    try {
+      const res = await mgmtFetch(`/api/management/rankings/monthly?month=${encodeURIComponent(rankingMonth)}`);
+      if (!res.ok) {
+        setMonthlyRankingMsg({ text: t(locale, "forbidden"), isError: true });
+        setMonthlyRanking(null);
+        return;
+      }
+      const data: MonthlyRankingResponse = await res.json();
+      setMonthlyRanking(data);
+    } catch {
+      setMonthlyRankingMsg({ text: t(locale, "forbidden"), isError: true });
+    } finally {
+      setMonthlyRankingLoading(false);
+    }
+  };
+
+  const loadPsRanking = async () => {
+    if (!activeProblemset) return;
+    setPsRankingLoading(true);
+    setPsRankingMsg(null);
+    try {
+      const res = await fetch(`/api/problem-sets/${encodeURIComponent(activeProblemset.id)}/ranking`, {
+        credentials: "include",
+      });
+      if (!res.ok) {
+        setPsRankingMsg({ text: t(locale, "forbidden"), isError: true });
+        setPsRanking(null);
+        return;
+      }
+      const data: ProblemSetRankingResponse = await res.json();
+      setPsRanking(data);
+      if (isStaff) {
+        const solversRes = await mgmtFetch(
+          `/api/management/problemsets/${encodeURIComponent(activeProblemset.id)}/solvers`,
+        );
+        if (solversRes.ok) setPsSolvers(await solversRes.json());
+      }
+    } catch {
+      setPsRankingMsg({ text: t(locale, "forbidden"), isError: true });
+    } finally {
+      setPsRankingLoading(false);
+    }
+  };
+
+  const handleViewUserSubmissions = (user: ManagementUser) => {
+    setStaffSubUsername(user.username || user.email);
+    setStaffSubsPage(1);
+    setMgmtTab("submissions");
+    setView("management");
+  };
+
+  useEffect(() => {
+    if (view !== "management" || !isStaff) return;
+    void Promise.resolve().then(() => {
+      if (mgmtTab === "announcements") return loadManageAnnouncements();
+      if (mgmtTab === "submissions") return loadStaffSubmissions(1);
+      if (mgmtTab === "rankings") return loadMonthlyRanking();
+      return undefined;
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view, mgmtTab, isStaff]);
+
   const [problemsets, setProblemsets] = useState<ProblemsetSummary[]>([]);
   const [manageProblemsets, setManageProblemsets] = useState<ProblemsetSummary[]>([]);
   const [unassignedProblems, setUnassignedProblems] = useState<ProblemSummary[]>([]);
   const [activeProblemset, setActiveProblemset] = useState<ProblemsetDetail | null>(null);
   const [activeUnassignedMode, setActiveUnassignedMode] = useState<boolean>(false);
+
   const [unlockedTokens, setUnlockedTokens] = useState<Record<string, string>>(() => ({
     ...loadSavedTokens(),
     ...(readSessionCookie().unlockedTokens || {}),
@@ -603,6 +967,9 @@ export default function App() {
   const handleBackToProblemsets = () => {
     setActiveProblemset(null);
     setActiveUnassignedMode(false);
+    setPsDetailTab("problem");
+    setPsRanking(null);
+    setPsSolvers(null);
     resetActiveProblemState();
   };
 
@@ -619,6 +986,9 @@ export default function App() {
       return "locked";
     }
     setActiveProblemset(data);
+    setPsDetailTab("problem");
+    setPsRanking(null);
+    setPsSolvers(null);
     if (data.unlocked_after_end) {
       setReunlockedPsIds((prev) => ({ ...prev, [ps.id]: true }));
     }
@@ -662,6 +1032,9 @@ export default function App() {
   const handleEnterUnassigned = () => {
     setActiveProblemset(null);
     setActiveUnassignedMode(true);
+    setPsDetailTab("problem");
+    setPsRanking(null);
+    setPsSolvers(null);
     resetActiveProblemState();
     setView("gym");
   };
@@ -1414,7 +1787,7 @@ export default function App() {
             Gym
             <span>{t(locale, "navGymHint")}</span>
           </button>
-          {isAdmin && (
+          {isStaff && (
             <button
               type="button"
               className={`nav-tab ${view === "management" ? "active" : ""}`}
@@ -1426,6 +1799,47 @@ export default function App() {
           )}
         </div>
       </div>
+
+      {announcements.length > 0 && (
+        <section className="announcements-section" aria-label={t(locale, "announcementsTitle")}>
+          <div className="panel announcements-panel">
+            <div className="announcements-head">
+              <h3>
+                📣 {t(locale, "announcementsTitle")}
+                <span className="badge">{announcements.length}</span>
+              </h3>
+              <button
+                type="button"
+                className="announcements-toggle"
+                onClick={() => setAnnouncementsExpanded((v) => !v)}
+              >
+                {announcementsExpanded ? t(locale, "hide") : t(locale, "show")}
+              </button>
+            </div>
+            {announcementsExpanded && (
+              <div className="announcements-list">
+                {announcements.map((a) => (
+                  <article key={a.id} className={`announcement-card ${a.is_pinned ? "pinned" : ""}`}>
+                    <div className="announcement-card-head">
+                      <h4>
+                        {a.is_pinned && <span className="announcement-pin">{t(locale, "announcementPinned")}</span>}
+                        {a.title}
+                      </h4>
+                      <span className="announcement-meta">
+                        {t(locale, "announcementBy", {
+                          author: a.author_name || t(locale, "roleAdmin"),
+                          date: formatSchedule(locale, a.created_at),
+                        })}
+                      </span>
+                    </div>
+                    <Markdown content={a.content_md} className="announcement-markdown" />
+                  </article>
+                ))}
+              </div>
+            )}
+          </div>
+        </section>
+      )}
 
       <main
         className={`container ${
@@ -1646,7 +2060,8 @@ export default function App() {
                         className={`problem-item ${selectedProblem?.id === p.id ? "active" : ""}`}
                         onClick={() => handleSelectProblem(p.id)}
                       >
-                        <span>
+                        <span className="problem-item-title">
+                          {p.is_solved && <span className="ac-check" title="AC">✓</span>}
                           {p.id} - {p.title}
                         </span>
                         <span className="badge">{t(locale, "testsCount", { count: p.test_count })}</span>
@@ -1657,12 +2072,147 @@ export default function App() {
               </aside>
 
               <section className="panel">
-              {selectedProblem ? (
+              {activeProblemset && (
+                <div className="ps-detail-tabs">
+                  <button
+                    type="button"
+                    className={`ps-detail-tab ${psDetailTab === "problem" ? "active" : ""}`}
+                    onClick={() => setPsDetailTab("problem")}
+                  >
+                    {t(locale, "psTabProblem")}
+                  </button>
+                  <button
+                    type="button"
+                    className={`ps-detail-tab ${psDetailTab === "ranking" ? "active" : ""}`}
+                    onClick={() => {
+                      setPsDetailTab("ranking");
+                      void loadPsRanking();
+                    }}
+                  >
+                    🏆 {t(locale, "psTabRanking")}
+                  </button>
+                  {isStaff && psDetailTab === "ranking" && (
+                    <div className="ps-detail-staff-actions">
+                      <a
+                        className="ps-detail-action"
+                        href={staffDownloadUrl("/api/management/submissions/export-zip", {
+                          problem_set_id: activeProblemset.id,
+                        })}
+                      >
+                        ⬇ {t(locale, "psRankingDownloadZip")}
+                      </a>
+                      <button
+                        type="button"
+                        className="ps-detail-action"
+                        onClick={() => void loadPsRanking()}
+                      >
+                        ↻ {t(locale, "psRankingRefresh")}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+              {activeProblemset && psDetailTab === "ranking" ? (
+                <div className="ps-ranking-panel">
+                  <div className="ps-lobby-head">
+                    <div>
+                      <p className="eyebrow">{activeProblemset.title}</p>
+                      <h2>{t(locale, "psRankingTitle")}</h2>
+                      <p className="muted">{t(locale, "psRankingDesc")}</p>
+                    </div>
+                  </div>
+                  {psRankingLoading && <p className="muted">{t(locale, "loading")}</p>}
+                  {psRankingMsg && <p className="WA">{psRankingMsg.text}</p>}
+                  {!psRankingLoading && psRanking && psRanking.rankings.length === 0 ? (
+                    <p className="muted">{t(locale, "psRankingEmpty")}</p>
+                  ) : psRanking && (
+                    <div className="table-scroll">
+                      <table className="ps-ranking-table">
+                        <thead>
+                          <tr>
+                            <th>{t(locale, "psRankingRank")}</th>
+                            <th className="ranking-user-col">{t(locale, "psRankingUser")}</th>
+                            <th>{t(locale, "psRankingSolved")}</th>
+                            {psRanking.problem_ids.map((pid) => (
+                              <th key={pid} title={pid}>{pid}</th>
+                            ))}
+                            <th>{t(locale, "psRankingAttempts")}</th>
+                            <th>{t(locale, "psRankingLastAc")}</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {psRanking.rankings.map((row) => (
+                            <tr key={row.user_id}>
+                              <td>{row.rank}</td>
+                              <td>
+                                <div className="ranking-user-main">{row.display_name || row.username}</div>
+                                <div className="ranking-user-sub">@{row.username}</div>
+                              </td>
+                              <td><strong>{row.solved_count}</strong></td>
+                              {psRanking.problem_ids.map((pid) => {
+                                const status = row.statuses[pid] || "UNSOLVED";
+                                const attempts = row.attempts[pid] || 0;
+                                const statusLabel = status === "AC"
+                                  ? t(locale, "statusAC")
+                                  : status === "ATTEMPTED"
+                                    ? t(locale, "statusAttempted")
+                                    : t(locale, "statusUnsolved");
+                                return (
+                                  <td key={pid}>
+                                    <span
+                                      className={`ps-status-cell ${status.toLowerCase()}`}
+                                      title={`${pid}: ${statusLabel} (${attempts})`}
+                                    >
+                                      {status === "AC" ? "✓" : status === "ATTEMPTED" ? "·" : "—"}
+                                    </span>
+                                  </td>
+                                );
+                              })}
+                              <td>{row.total_submissions}</td>
+                              <td>{row.last_ac_time ? formatDate(locale, row.last_ac_time) : "—"}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                  {isStaff && psSolvers && (
+                    <div className="ps-solvers-panel">
+                      <h3>{t(locale, "psRankingSolvedBy")}</h3>
+                      <div className="ps-solvers-grid">
+                        {(psRanking?.problem_ids || []).map((pid) => {
+                          const list = psSolvers.solvers[pid] || [];
+                          return (
+                            <div key={pid} className="ps-solvers-card">
+                              <strong>{pid}</strong>
+                              <span className="badge">{list.length}</span>
+                              {list.length === 0 ? (
+                                <p className="muted">{t(locale, "staffSubNoSolvers")}</p>
+                              ) : (
+                                <ul>
+                                  {list.map((s) => (
+                                    <li key={s.user_id}>
+                                      @{s.username} <span className="muted">({s.display_name})</span>
+                                    </li>
+                                  ))}
+                                </ul>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ) : selectedProblem ? (
                 <div>
                   <div className="gym-problem-head">
                     <div>
                       <p className="eyebrow">{t(locale, "gymMode")}</p>
                       <h2>
+                        {activeProblemset?.problems.find((p) => p.id === selectedProblem.id)?.is_solved && (
+                          <span className="ac-check" title="AC">✓</span>
+                        )}
                         {selectedProblem.id} — {selectedProblem.title}
                       </h2>
                       <p className="muted">{t(locale, "testCases", { count: selectedProblem.test_count })}</p>
@@ -1957,7 +2507,7 @@ export default function App() {
             </section>
           </>
           )
-        ) : !managementUnlocked && !isAdmin ? (
+        ) : !managementUnlocked && !isStaff ? (
           <section className="panel mgmt-lock-panel">
             <div className="mgmt-lock-card">
               <div className="mgmt-lock-icon" aria-hidden="true">🔒</div>
@@ -2026,6 +2576,32 @@ export default function App() {
                   <span className="badge">{adminUsers.length}</span>
                 </button>
               )}
+              {isStaff && (
+                <>
+                  <button
+                    type="button"
+                    className={`mgmt-subtab ${mgmtTab === "announcements" ? "active" : ""}`}
+                    onClick={() => setMgmtTab("announcements")}
+                  >
+                    📣 {t(locale, "mgmtTabAnnouncements")}
+                    <span className="badge">{manageAnnouncements.length}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`mgmt-subtab ${mgmtTab === "submissions" ? "active" : ""}`}
+                    onClick={() => setMgmtTab("submissions")}
+                  >
+                    📄 {t(locale, "mgmtTabSubmissions")}
+                  </button>
+                  <button
+                    type="button"
+                    className={`mgmt-subtab ${mgmtTab === "rankings" ? "active" : ""}`}
+                    onClick={() => setMgmtTab("rankings")}
+                  >
+                    🏆 {t(locale, "mgmtTabMonthlyRanking")}
+                  </button>
+                </>
+              )}
             </div>
 
             {mgmtTab === "users" ? (
@@ -2037,8 +2613,45 @@ export default function App() {
                     <p className="muted">{t(locale, "adminUsersDesc")}</p>
                   </div>
                   <button type="button" onClick={() => void loadAdminUsers()} disabled={adminUsersLoading}>
-                    {t(locale, "adminUsersRefresh")}
+                    ↻ {t(locale, "adminUsersRefresh")}
                   </button>
+                </div>
+                <div className="admin-users-toolbar">
+                  <div className="admin-user-search-wrap">
+                    <span className="admin-user-search-icon" aria-hidden="true">🔍</span>
+                    <input
+                      type="text"
+                      className="admin-user-search"
+                      placeholder={t(locale, "usersSearchPlaceholder")}
+                      value={adminUserSearch}
+                      onChange={(e) => setAdminUserSearch(e.target.value)}
+                      aria-label={t(locale, "usersSearchPlaceholder")}
+                    />
+                    {adminUserSearch && (
+                      <button
+                        type="button"
+                        className="admin-user-search-clear"
+                        onClick={() => setAdminUserSearch("")}
+                        aria-label="Clear"
+                      >
+                        ✕
+                      </button>
+                    )}
+                  </div>
+                  <select
+                    className="ps-filter-select admin-user-role-filter"
+                    value={adminRoleFilter}
+                    onChange={(e) => setAdminRoleFilter(e.target.value as "all" | UserRole)}
+                    aria-label={t(locale, "usersAllRoles")}
+                  >
+                    <option value="all">{t(locale, "usersAllRoles")}</option>
+                    <option value="admin">{t(locale, "roleAdmin")}</option>
+                    <option value="ta">{t(locale, "roleTa")}</option>
+                    <option value="user">{t(locale, "roleUser")}</option>
+                  </select>
+                  <span className="admin-user-counter">
+                    {t(locale, "usersShowing", { shown: filteredAdminUsers.length, total: adminUsers.length })}
+                  </span>
                 </div>
                 {adminUsersLoading && <p className="muted">{t(locale, "adminUsersLoading")}</p>}
                 {adminUsersMsg && (
@@ -2046,45 +2659,469 @@ export default function App() {
                 )}
                 {!adminUsersLoading && adminUsers.length === 0 ? (
                   <p className="muted">{t(locale, "adminUsersEmpty")}</p>
+                ) : !adminUsersLoading && filteredAdminUsers.length === 0 ? (
+                  <div className="admin-users-empty">{t(locale, "usersEmptyMatch")}</div>
                 ) : (
                   <div className="admin-users-table-wrap">
                     <table className="admin-users-table">
                       <thead>
                         <tr>
                           <th>#</th>
-                          <th>{t(locale, "adminTabUsers")}</th>
-                          <th>Email</th>
-                          <th>Role</th>
+                          <th className="admin-user-col">{t(locale, "adminTabUsers")}</th>
+                          <th>{t(locale, "usersSubmissions")}</th>
+                          <th>{t(locale, "usersRole")}</th>
+                          <th>Actions</th>
                         </tr>
                       </thead>
                       <tbody>
-                        {adminUsers.map((u) => (
+                        {filteredAdminUsers.map((u) => (
                           <tr key={u.id}>
                             <td>{u.id}</td>
                             <td className="admin-user-cell">
-                              {u.picture && (
+                              {u.picture ? (
                                 <img src={u.picture} alt={u.name} className="auth-avatar" referrerPolicy="no-referrer" />
+                              ) : (
+                                <span className="user-avatar-fallback">{getInitials(u.name, u.email)}</span>
                               )}
-                              <span>{u.name || u.email}</span>
+                              <div className="admin-user-lines">
+                                <div className="admin-user-line1">
+                                  <strong>{u.name || u.username || u.email}</strong>
+                                  <span className="admin-user-username">
+                                    @{u.username || String(u.email || "").split("@")[0]}
+                                  </span>
+                                </div>
+                                <div className="admin-user-email">{u.email}</div>
+                              </div>
                             </td>
-                            <td>{u.email}</td>
                             <td>
-                              <select
-                                className="ps-filter-select"
-                                value={u.role}
-                                disabled={u.id === authUser?.id}
-                                onChange={(e) => void handleChangeUserRole(u, e.target.value as UserRole)}
+                              {u.submission_count !== undefined ? (
+                                <span className="user-sub-stats">
+                                  {u.submission_count}{" "}
+                                  <span className="muted">
+                                    / <strong className="AC">{u.ac_count || 0}</strong> {t(locale, "usersAc")}
+                                  </span>
+                                </span>
+                              ) : "—"}
+                            </td>
+                            <td>
+                              <div className="admin-user-role-cell">
+                                <span className={`role-badge role-badge-${u.role}`}>{u.role}</span>
+                                <select
+                                  className="ps-filter-select"
+                                  value={u.role}
+                                  disabled={!isAdmin || u.id === authUser?.id}
+                                  onChange={(e) => void handleChangeUserRole(u, e.target.value as UserRole)}
+                                >
+                                  <option value="user">{t(locale, "roleUser")}</option>
+                                  <option value="ta">{t(locale, "roleTa")}</option>
+                                  <option value="admin">{t(locale, "roleAdmin")}</option>
+                                </select>
+                              </div>
+                            </td>
+                            <td>
+                              <button
+                                type="button"
+                                className="admin-user-action"
+                                onClick={() => handleViewUserSubmissions(u)}
                               >
-                                <option value="user">{t(locale, "roleUser")}</option>
-                                <option value="ta">{t(locale, "roleTa")}</option>
-                                <option value="admin">{t(locale, "roleAdmin")}</option>
-                              </select>
+                                📄 {t(locale, "usersViewSubmissions")}
+                              </button>
                             </td>
                           </tr>
                         ))}
                       </tbody>
                     </table>
                   </div>
+                )}
+              </section>
+            ) : mgmtTab === "announcements" ? (
+              <section className="panel announcements-manage-panel">
+                <div className="ps-lobby-head">
+                  <div>
+                    <p className="eyebrow">Management · Markdown</p>
+                    <h2>{t(locale, "mgmtTabAnnouncements")}</h2>
+                  </div>
+                  <button type="button" onClick={startNewAnnouncement}>+ {t(locale, "announcementNew")}</button>
+                </div>
+                <form onSubmit={handleSaveAnnouncement} className="announcement-editor">
+                  <label className="field-label">{t(locale, "announcementTitle")}</label>
+                  <input
+                    type="text"
+                    value={announcementTitle}
+                    onChange={(e) => setAnnouncementTitle(e.target.value)}
+                    placeholder={t(locale, "announcementTitle")}
+                    required
+                  />
+                  <div className="announcement-options">
+                    <label>
+                      <input
+                        type="checkbox"
+                        checked={announcementPinned}
+                        onChange={(e) => setAnnouncementPinned(e.target.checked)}
+                      />
+                      {" "}{t(locale, "announcementPinnedLabel")}
+                    </label>
+                    <label>
+                      <input
+                        type="checkbox"
+                        checked={announcementPublished}
+                        onChange={(e) => setAnnouncementPublished(e.target.checked)}
+                      />
+                      {" "}{t(locale, "announcementPublishedLabel")}
+                    </label>
+                    <label className="md-file-label">
+                      📂 {t(locale, "announcementLoadMd")}
+                      <input
+                        type="file"
+                        accept=".md,text/markdown,text/plain"
+                        onChange={(e) => void handleLoadAnnouncementMd(e)}
+                      />
+                    </label>
+                  </div>
+                  <div className="announcement-mode-row">
+                    <span className="field-label">{t(locale, "announcementContent")}</span>
+                    <div className="announcement-mode-btns">
+                      {(["edit", "split", "preview"] as AnnouncementEditorMode[]).map((mode) => (
+                        <button
+                          key={mode}
+                          type="button"
+                          className={`announcement-mode-btn ${announcementMode === mode ? "active" : ""}`}
+                          onClick={() => setAnnouncementMode(mode)}
+                        >
+                          {mode === "edit"
+                            ? t(locale, "announcementEditMode")
+                            : mode === "split"
+                              ? t(locale, "announcementSplitMode")
+                              : t(locale, "announcementPreviewMode")}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className={`announcement-editor-body mode-${announcementMode}`}>
+                    {announcementMode !== "preview" && (
+                      <textarea
+                        className="announcement-textarea"
+                        value={announcementContent}
+                        onChange={(e) => setAnnouncementContent(e.target.value)}
+                        placeholder="# Markdown..."
+                        rows={12}
+                      />
+                    )}
+                    {announcementMode !== "edit" && (
+                      <div className="announcement-preview">
+                        <Markdown content={announcementContent} />
+                      </div>
+                    )}
+                  </div>
+                  {announcementMsg && (
+                    <p className={announcementMsg.isError ? "form-error" : "form-success"}>{announcementMsg.text}</p>
+                  )}
+                  <div className="announcement-editor-actions">
+                    <button type="submit" disabled={announcementSaving}>
+                      {announcementSaving
+                        ? t(locale, "loading")
+                        : announcementEditingId
+                          ? t(locale, "announcementUpdate")
+                          : t(locale, "announcementCreate")}
+                    </button>
+                    {announcementEditingId && (
+                      <button type="button" className="modal-secondary" onClick={startNewAnnouncement}>
+                        {t(locale, "close")}
+                      </button>
+                    )}
+                  </div>
+                </form>
+                <div className="announcement-manage-list">
+                  <h3>{t(locale, "announcementsTitle")} ({manageAnnouncements.length})</h3>
+                  {manageAnnouncements.length === 0 ? (
+                    <p className="muted">{t(locale, "announcementsEmpty")}</p>
+                  ) : (
+                    manageAnnouncements.map((a) => (
+                      <div key={a.id} className={`announcement-manage-row ${a.is_pinned ? "pinned" : ""}`}>
+                        <div>
+                          <strong>{a.title}</strong>
+                          <span className="announcement-manage-badges">
+                            {a.is_pinned && <span className="badge">{t(locale, "announcementPinned")}</span>}
+                            <span className={`badge ${a.is_published ? "AC" : "muted"}`}>
+                              {a.is_published ? t(locale, "announcementPublished") : t(locale, "announcementDraft")}
+                            </span>
+                            <span className="submission-meta">{formatSchedule(locale, a.created_at)}</span>
+                          </span>
+                        </div>
+                        <div className="announcement-manage-actions">
+                          <button type="button" className="modal-secondary" onClick={() => startEditAnnouncement(a)}>
+                            {t(locale, "announcementEdit")}
+                          </button>
+                          <button type="button" className="danger-btn" onClick={() => void handleDeleteAnnouncement(a)}>
+                            {t(locale, "announcementDelete")}
+                          </button>
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </section>
+            ) : mgmtTab === "submissions" ? (
+              <section className="panel staff-submissions-panel">
+                <div className="ps-lobby-head">
+                  <div>
+                    <p className="eyebrow">Management · Staff only</p>
+                    <h2>{t(locale, "staffSubTitle")}</h2>
+                    <p className="muted">{t(locale, "staffSubDesc")}</p>
+                  </div>
+                  <button type="button" onClick={() => void loadStaffSubmissions(1)} disabled={staffSubsLoading}>
+                    ↻ {t(locale, "staffSubRefresh")}
+                  </button>
+                </div>
+                <div className="staff-filters">
+                  <input
+                    type="text"
+                    placeholder={t(locale, "staffSubUsername")}
+                    value={staffSubUsername}
+                    onChange={(e) => setStaffSubUsername(e.target.value)}
+                  />
+                  <select value={staffSubProblem} onChange={(e) => setStaffSubProblem(e.target.value)}>
+                    <option value="">{t(locale, "staffSubAll")} · {t(locale, "staffSubProblem")}</option>
+                    {problems.map((p) => <option key={p.id} value={p.id}>{p.id}</option>)}
+                  </select>
+                  <select value={staffSubSet} onChange={(e) => setStaffSubSet(e.target.value)}>
+                    <option value="">{t(locale, "staffSubAll")} · {t(locale, "staffSubSet")}</option>
+                    {(manageProblemsets.length ? manageProblemsets : problemsets).map((ps) => (
+                      <option key={ps.id} value={ps.id}>{ps.title || ps.id}</option>
+                    ))}
+                  </select>
+                  <select value={staffSubVerdict} onChange={(e) => setStaffSubVerdict(e.target.value)}>
+                    <option value="">{t(locale, "staffSubAll")} · {t(locale, "staffSubVerdict")}</option>
+                    {(["AC", "WA", "TLE", "RE", "CE"] as Verdict[]).map((v) => (
+                      <option key={v} value={v}>{v}</option>
+                    ))}
+                  </select>
+                  <select value={staffSubLanguage} onChange={(e) => setStaffSubLanguage(e.target.value)}>
+                    <option value="">{t(locale, "staffSubAll")} · {t(locale, "staffSubLanguage")}</option>
+                    {(["cpp", "c", "python"] as Language[]).map((lang) => (
+                      <option key={lang} value={lang}>{lang}</option>
+                    ))}
+                  </select>
+                  <input
+                    type="month"
+                    value={staffSubMonth}
+                    onChange={(e) => setStaffSubMonth(e.target.value)}
+                    title={t(locale, "staffSubMonth")}
+                  />
+                  <button type="button" onClick={() => void loadStaffSubmissions(1)}>
+                    {t(locale, "staffSubRefresh")}
+                  </button>
+                </div>
+                <div className="staff-export-bar">
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={staffSubOnlyAc}
+                      onChange={(e) => setStaffSubOnlyAc(e.target.checked)}
+                    />
+                    {" "}{t(locale, "staffSubOnlyAc")}
+                  </label>
+                  <a
+                    className="staff-zip-link"
+                    href={staffDownloadUrl("/api/management/submissions/export-zip", {
+                      problem_set_id: staffSubSet,
+                      problem_id: staffSubProblem,
+                      month: staffSubMonth,
+                      only_ac: staffSubOnlyAc,
+                    })}
+                  >
+                    ⬇ {t(locale, "staffSubExportZip")} (submission_problem_set.zip)
+                  </a>
+                </div>
+                {staffSubsMsg && <p className={staffSubsMsg.isError ? "WA" : "AC"}>{staffSubsMsg.text}</p>}
+                {staffSubsLoading ? (
+                  <p className="muted">{t(locale, "loading")}</p>
+                ) : staffSubs.length === 0 ? (
+                  <p className="muted">{t(locale, "staffSubEmpty")}</p>
+                ) : (
+                  <>
+                    <div className="table-scroll">
+                      <table className="staff-sub-table">
+                        <thead>
+                          <tr>
+                            <th>User</th>
+                            <th>{t(locale, "staffSubProblem")}</th>
+                            <th>{t(locale, "staffSubSet")}</th>
+                            <th>{t(locale, "staffSubVerdict")}</th>
+                            <th>{t(locale, "staffSubLanguage")}</th>
+                            <th>{t(locale, "staffSubMonth")}</th>
+                            <th>Actions</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {staffSubs.map((s) => (
+                            <tr key={`${s.problem_id}-${s.id}`}>
+                              <td>
+                                <div className="ranking-user-main">{s.display_name || s.username}</div>
+                                <div className="ranking-user-sub">@{s.username}</div>
+                              </td>
+                              <td>{s.problem_id}</td>
+                              <td>{s.problemset_id || "—"}</td>
+                              <td><span className={`verdict ${s.overall}`}>{s.overall}</span></td>
+                              <td>{s.language}</td>
+                              <td>{s.created_at ? formatDate(locale, s.created_at) : "—"}</td>
+                              <td className="staff-sub-actions">
+                                <button
+                                  type="button"
+                                  className="modal-secondary"
+                                  onClick={() => void handleOpenStaffSubmissionCode(s)}
+                                >
+                                  {t(locale, "staffSubViewCode")}
+                                </button>
+                                <a
+                                  className="staff-zip-link"
+                                  href={staffDownloadUrl(
+                                    `/api/management/submissions/${encodeURIComponent(s.id)}/download`,
+                                    { problem_id: s.problem_id },
+                                  )}
+                                >
+                                  ⬇ {t(locale, "staffSubDownload")}
+                                </a>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                    <div className="staff-pagination">
+                      <span>{t(locale, "staffSubShowing", { total: staffSubsTotal, page: staffSubsPage, pages: staffSubsPages })}</span>
+                      <div>
+                        <button
+                          type="button"
+                          className="modal-secondary"
+                          disabled={staffSubsPage <= 1}
+                          onClick={() => void loadStaffSubmissions(staffSubsPage - 1)}
+                        >
+                          ← {t(locale, "staffSubPrev")}
+                        </button>
+                        <button
+                          type="button"
+                          className="modal-secondary"
+                          disabled={staffSubsPage >= staffSubsPages}
+                          onClick={() => void loadStaffSubmissions(staffSubsPage + 1)}
+                        >
+                          {t(locale, "staffSubNext")} →
+                        </button>
+                      </div>
+                    </div>
+                    <div className="ps-solvers-panel">
+                      <h3>{t(locale, "staffSubSolvedBy")}</h3>
+                      {Object.keys(staffSubSetSolvers?.solvers || {}).length > 0 ? (
+                        <div className="ps-solvers-grid">
+                          {Object.entries(staffSubSetSolvers!.solvers).map(([pid, list]) => (
+                            <div key={pid} className="ps-solvers-card">
+                              <strong>{pid}</strong>
+                              <span className="badge">{list.length}</span>
+                              {list.length === 0 ? (
+                                <p className="muted">{t(locale, "staffSubNoSolvers")}</p>
+                              ) : (
+                                <ul>
+                                  {list.map((s) => (
+                                    <li key={s.user_id}>@{s.username}</li>
+                                  ))}
+                                </ul>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      ) : (() => {
+                        const solvedMap = new Map<string, Set<string>>();
+                        for (const s of staffSubs) {
+                          if (s.overall !== "AC") continue;
+                          if (!solvedMap.has(s.problem_id)) solvedMap.set(s.problem_id, new Set());
+                          solvedMap.get(s.problem_id)!.add(s.username);
+                        }
+                        if (solvedMap.size === 0) return <p className="muted">{t(locale, "staffSubNoSolvers")}</p>;
+                        return (
+                          <div className="ps-solvers-grid">
+                            {Array.from(solvedMap.entries()).map(([pid, names]) => (
+                              <div key={pid} className="ps-solvers-card">
+                                <strong>{pid}</strong>
+                                <span className="badge">{names.size}</span>
+                                <ul>{Array.from(names).map((name) => <li key={name}>@{name}</li>)}</ul>
+                              </div>
+                            ))}
+                          </div>
+                        );
+                      })()}
+                    </div>
+                  </>
+                )}
+              </section>
+            ) : mgmtTab === "rankings" ? (
+              <section className="panel monthly-rank-panel">
+                <div className="ps-lobby-head">
+                  <div>
+                    <p className="eyebrow">Management · Analytics</p>
+                    <h2>{t(locale, "monthlyRankTitle")}</h2>
+                    <p className="muted">{t(locale, "monthlyRankDesc")}</p>
+                  </div>
+                  <div className="monthly-rank-controls">
+                    <label className="field-label">{t(locale, "monthlyRankMonth")}</label>
+                    <input
+                      type="month"
+                      value={rankingMonth}
+                      onChange={(e) => setRankingMonth(e.target.value)}
+                    />
+                    <button type="button" onClick={() => void loadMonthlyRanking()} disabled={monthlyRankingLoading}>
+                      ↻ {t(locale, "staffSubRefresh")}
+                    </button>
+                  </div>
+                </div>
+                {monthlyRankingMsg && <p className="WA">{monthlyRankingMsg.text}</p>}
+                {monthlyRankingLoading ? (
+                  <p className="muted">{t(locale, "loading")}</p>
+                ) : !monthlyRanking || monthlyRanking.rankings.length === 0 ? (
+                  <p className="muted">{t(locale, "monthlyRankEmpty")}</p>
+                ) : (
+                  <>
+                    <h3>{t(locale, "monthlyRankChartTitle")} · {monthlyRanking.month}</h3>
+                    <div className="monthly-chart-wrap">
+                      <ResponsiveContainer width="100%" height={320}>
+                        <BarChart data={monthlyRanking.rankings} margin={{ top: 12, right: 16, left: 0, bottom: 8 }}>
+                          <CartesianGrid strokeDasharray="3 3" strokeOpacity={0.25} />
+                          <XAxis dataKey="username" tick={{ fontSize: 11 }} />
+                          <YAxis allowDecimals={false} tick={{ fontSize: 11 }} />
+                          <Tooltip />
+                          <Legend />
+                          <Bar dataKey="total_submissions" name={t(locale, "monthlyRankTotalSubs")} fill="#5b9dff" radius={[4, 4, 0, 0]} />
+                          <Bar dataKey="total_ac" name={t(locale, "monthlyRankTotalAc")} fill="#34d399" radius={[4, 4, 0, 0]} />
+                        </BarChart>
+                      </ResponsiveContainer>
+                    </div>
+                    <div className="table-scroll">
+                      <table className="monthly-rank-table">
+                        <thead>
+                          <tr>
+                            <th>#</th>
+                            <th>{t(locale, "monthlyRankUser")}</th>
+                            <th>{t(locale, "monthlyRankTotalSubs")}</th>
+                            <th>{t(locale, "monthlyRankTotalAc")}</th>
+                            <th>{t(locale, "monthlyRankUniqueAc")}</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {monthlyRanking.rankings.map((row) => (
+                            <tr key={row.user_id}>
+                              <td>{row.rank}</td>
+                              <td>
+                                <div className="ranking-user-main">{row.display_name || row.username}</div>
+                                <div className="ranking-user-sub">@{row.username} · {row.email}</div>
+                              </td>
+                              <td>{row.total_submissions}</td>
+                              <td><strong className="AC">{row.total_ac}</strong></td>
+                              <td>{row.unique_ac_problems}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </>
                 )}
               </section>
             ) : mgmtTab === "problemsets" ? (
@@ -2708,6 +3745,56 @@ export default function App() {
             <div className="submission-modal-footer">
               <button type="button" className="modal-secondary" onClick={() => setViewingSubmission(null)}>{t(locale, "close")}</button>
               <button type="button" onClick={handleUseSubmissionCode}>{t(locale, "loadThisCode")}</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {(staffSubDetail || staffSubDetailLoading) && (
+        <div className="modal-backdrop" onClick={() => setStaffSubDetail(null)}>
+          <div className="submission-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="submission-modal-header">
+              <div>
+                <p className="eyebrow">{t(locale, "staffSubCodeTitle")}</p>
+                <h3>
+                  {staffSubDetail ? (
+                    <>
+                      <span className={`verdict ${staffSubDetail.overall}`}>{staffSubDetail.overall}</span>
+                      <span className="submission-meta">
+                        {" "}· {staffSubDetail.problem_id} · @{staffSubDetail.username} · {staffSubDetail.language} ·{" "}
+                        {formatDate(locale, staffSubDetail.created_at)}
+                      </span>
+                    </>
+                  ) : t(locale, "loading")}
+                </h3>
+              </div>
+              <button type="button" className="modal-close" onClick={() => setStaffSubDetail(null)}>✕</button>
+            </div>
+            {staffSubDetail ? (
+              <CodeViewer
+                code={staffSubDetail.code || ""}
+                language={(["cpp", "c", "python"] as Language[]).includes(staffSubDetail.language as Language)
+                  ? (staffSubDetail.language as Language)
+                  : "cpp"}
+              />
+            ) : (
+              <p className="muted" style={{ padding: 16 }}>{t(locale, "loading")}</p>
+            )}
+            <div className="submission-modal-footer">
+              {staffSubDetail && (
+                <a
+                  className="staff-zip-link"
+                  href={staffDownloadUrl(
+                    `/api/management/submissions/${encodeURIComponent(staffSubDetail.id)}/download`,
+                    { problem_id: staffSubDetail.problem_id },
+                  )}
+                >
+                  ⬇ {t(locale, "staffSubDownload")}
+                </a>
+              )}
+              <button type="button" className="modal-secondary" onClick={() => setStaffSubDetail(null)}>
+                {t(locale, "close")}
+              </button>
             </div>
           </div>
         </div>

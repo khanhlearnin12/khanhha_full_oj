@@ -2,8 +2,10 @@ import asyncio
 import glob
 import hashlib
 import hmac
+import io
 import json
 import os
+import posixpath
 import re
 import secrets
 import shutil
@@ -14,6 +16,7 @@ import threading
 import time
 import zipfile
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
 from pathlib import Path
 from typing import List, Optional
 from urllib.parse import urlencode
@@ -22,7 +25,7 @@ import jwt
 import requests as http_requests
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from google.auth.transport import requests as google_requests
@@ -118,6 +121,28 @@ def init_users_db() -> None:
                 "UPDATE users SET role = 'user' WHERE role IS NULL OR role NOT IN ('user', 'ta', 'admin')"
             )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_users_email ON users(email)")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS announcements (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title TEXT NOT NULL,
+                    content_md TEXT NOT NULL DEFAULT '',
+                    is_pinned INTEGER NOT NULL DEFAULT 0,
+                    is_published INTEGER NOT NULL DEFAULT 1,
+                    author_id INTEGER,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            ann_cols = {row["name"] for row in conn.execute("PRAGMA table_info(announcements)").fetchall()}
+            if "is_published" not in ann_cols:
+                conn.execute("ALTER TABLE announcements ADD COLUMN is_published INTEGER NOT NULL DEFAULT 1")
+            if "author_id" not in ann_cols:
+                conn.execute("ALTER TABLE announcements ADD COLUMN author_id INTEGER")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_announcements_order ON announcements(is_published, is_pinned, created_at)"
+            )
             conn.commit()
         finally:
             conn.close()
@@ -208,9 +233,23 @@ def set_user_role(user_id: int, role: str) -> Optional[dict]:
             conn.close()
 
 
+def _username_for_user(u: dict) -> str:
+    """Stable human-readable username derived from the Google email/name."""
+    email = str(u.get("email") or "").strip().lower()
+    if "@" in email:
+        local = re.sub(r"[^a-z0-9_.-]", "_", email.split("@", 1)[0]).strip("._-")
+        if local:
+            return local[:64]
+    name = re.sub(r"[^a-zA-Z0-9_.-]", "_", str(u.get("name") or "")).strip("._-")
+    if name:
+        return name[:64]
+    return f"user_{u.get('id') or 0}"
+
+
 def _public_user(u: dict) -> dict:
     return {
         "id": u.get("id"),
+        "username": _username_for_user(u),
         "email": u.get("email", ""),
         "name": u.get("name", ""),
         "picture": u.get("picture", ""),
@@ -218,6 +257,113 @@ def _public_user(u: dict) -> dict:
         "created_at": u.get("created_at", ""),
         "last_login": u.get("last_login", ""),
     }
+
+
+def _announcement_public(row: sqlite3.Row) -> dict:
+    return {
+        "id": int(row["id"]),
+        "title": row["title"],
+        "content_md": row["content_md"],
+        "is_pinned": bool(row["is_pinned"]),
+        "is_published": bool(row["is_published"]),
+        "author_id": row["author_id"],
+        "author_name": row["author_name"] if "author_name" in row.keys() else "",
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def list_announcements(published_only: bool = True) -> list[dict]:
+    with _USERS_DB_LOCK:
+        conn = _db_connect()
+        try:
+            where = "WHERE a.is_published = 1" if published_only else ""
+            rows = conn.execute(
+                f"""
+                SELECT a.*, COALESCE(u.name, '') AS author_name
+                FROM announcements a
+                LEFT JOIN users u ON u.id = a.author_id
+                {where}
+                ORDER BY a.is_pinned DESC, a.created_at DESC, a.id DESC
+                """
+            ).fetchall()
+            return [_announcement_public(r) for r in rows]
+        finally:
+            conn.close()
+
+
+def get_announcement(announcement_id: int) -> Optional[dict]:
+    with _USERS_DB_LOCK:
+        conn = _db_connect()
+        try:
+            row = conn.execute(
+                """
+                SELECT a.*, COALESCE(u.name, '') AS author_name
+                FROM announcements a
+                LEFT JOIN users u ON u.id = a.author_id
+                WHERE a.id = ?
+                """,
+                (announcement_id,),
+            ).fetchone()
+            return _announcement_public(row) if row else None
+        finally:
+            conn.close()
+
+
+def create_announcement(*, title: str, content_md: str, is_pinned: bool, is_published: bool, author_id: int) -> dict:
+    now = _now_iso()
+    with _USERS_DB_LOCK:
+        conn = _db_connect()
+        try:
+            cur = conn.execute(
+                """
+                INSERT INTO announcements (title, content_md, is_pinned, is_published, author_id, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (title, content_md, 1 if is_pinned else 0, 1 if is_published else 0, author_id, now, now),
+            )
+            conn.commit()
+            new_id = int(cur.lastrowid)
+        finally:
+            conn.close()
+    return get_announcement(new_id) or {}
+
+
+def update_announcement(announcement_id: int, **fields) -> Optional[dict]:
+    allowed = {"title", "content_md", "is_pinned", "is_published"}
+    updates = {k: v for k, v in fields.items() if k in allowed and v is not None}
+    if not updates:
+        return get_announcement(announcement_id)
+    updates["updated_at"] = _now_iso()
+    if "is_pinned" in updates:
+        updates["is_pinned"] = 1 if updates["is_pinned"] else 0
+    if "is_published" in updates:
+        updates["is_published"] = 1 if updates["is_published"] else 0
+    set_sql = ", ".join(f"{k} = ?" for k in updates)
+    with _USERS_DB_LOCK:
+        conn = _db_connect()
+        try:
+            cur = conn.execute(
+                f"UPDATE announcements SET {set_sql} WHERE id = ?",
+                (*updates.values(), announcement_id),
+            )
+            conn.commit()
+            if cur.rowcount == 0:
+                return None
+        finally:
+            conn.close()
+    return get_announcement(announcement_id)
+
+
+def delete_announcement(announcement_id: int) -> bool:
+    with _USERS_DB_LOCK:
+        conn = _db_connect()
+        try:
+            cur = conn.execute("DELETE FROM announcements WHERE id = ?", (announcement_id,))
+            conn.commit()
+            return cur.rowcount > 0
+        finally:
+            conn.close()
 
 
 def _require_auth_config() -> None:
@@ -519,7 +665,27 @@ class RoleUpdate(BaseModel):
 
 @app.get("/api/admin/users")
 async def admin_list_users(admin: dict = Depends(require_admin)):
-    return {"users": [_public_user(u) for u in list_users()]}
+    users = [_public_user(u) for u in list_users()]
+    # Optional submission/AC statistics for the Management > Users table.
+    try:
+        stats: dict[int, dict[str, int]] = {}
+        for rec in _load_staff_submission_records():
+            uid = rec.get("user_id")
+            if not uid:
+                continue
+            bucket = stats.setdefault(int(uid), {"submission_count": 0, "ac_count": 0})
+            bucket["submission_count"] += 1
+            if rec.get("overall") == "AC":
+                bucket["ac_count"] += 1
+        for u in users:
+            bucket = stats.get(int(u["id"]), {})
+            u["submission_count"] = bucket.get("submission_count", 0)
+            u["ac_count"] = bucket.get("ac_count", 0)
+    except Exception:
+        for u in users:
+            u["submission_count"] = 0
+            u["ac_count"] = 0
+    return {"users": users}
 
 
 @app.patch("/api/admin/users/{user_id}/role")
@@ -533,6 +699,73 @@ async def admin_update_user_role(user_id: int, payload: RoleUpdate, admin: dict 
     if updated is None:
         raise HTTPException(status_code=404, detail="Không tìm thấy người dùng.")
     return {"user": _public_user(updated)}
+
+
+# ------------------------- Announcements (SQLite, Markdown) -------------------------
+class AnnouncementCreate(BaseModel):
+    title: str
+    content_md: str = ""
+    is_pinned: bool = False
+    is_published: bool = True
+
+
+class AnnouncementUpdate(BaseModel):
+    title: Optional[str] = None
+    content_md: Optional[str] = None
+    is_pinned: Optional[bool] = None
+    is_published: Optional[bool] = None
+
+
+@app.get("/api/announcements")
+async def public_announcements():
+    """Published announcements only: pinned first, then newest created_at."""
+    return {"announcements": list_announcements(published_only=True)}
+
+
+@app.get("/api/management/announcements")
+async def management_announcements(_: dict = Depends(require_staff)):
+    """All announcements (including drafts) for admin/ta."""
+    return {"announcements": list_announcements(published_only=False)}
+
+
+@app.post("/api/management/announcements", status_code=201)
+async def management_create_announcement(payload: AnnouncementCreate, staff: dict = Depends(require_staff)):
+    title = str(payload.title or "").strip()
+    if not title:
+        raise HTTPException(status_code=400, detail="Tiêu đề không được để trống.")
+    created = create_announcement(
+        title=title[:300],
+        content_md=str(payload.content_md or ""),
+        is_pinned=bool(payload.is_pinned),
+        is_published=bool(payload.is_published),
+        author_id=int(staff["id"]),
+    )
+    return {"announcement": created}
+
+
+@app.put("/api/management/announcements/{announcement_id}")
+async def management_update_announcement(
+    announcement_id: int, payload: AnnouncementUpdate, _: dict = Depends(require_staff)
+):
+    fields = payload.model_dump(exclude_unset=True)
+    if "title" in fields:
+        fields["title"] = str(fields["title"] or "").strip()
+        if not fields["title"]:
+            raise HTTPException(status_code=400, detail="Tiêu đề không được để trống.")
+        fields["title"] = fields["title"][:300]
+    if "content_md" in fields:
+        fields["content_md"] = str(fields["content_md"] or "")
+    updated = update_announcement(announcement_id, **fields)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Không tìm thấy thông báo.")
+    return {"announcement": updated}
+
+
+@app.delete("/api/management/announcements/{announcement_id}")
+async def management_delete_announcement(announcement_id: int, _: dict = Depends(require_staff)):
+    if not delete_announcement(announcement_id):
+        raise HTTPException(status_code=404, detail="Không tìm thấy thông báo.")
+    return {"ok": True, "id": announcement_id}
 
 
 templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
@@ -1484,7 +1717,7 @@ async def create_problemset(payload: ProblemsetCreate, _: dict = Depends(require
 
 
 @app.get("/api/problemsets/{ps_id}")
-async def get_problemset(ps_id: str, x_access_token: Optional[str] = Header(default=None)):
+async def get_problemset(ps_id: str, request: Request, x_access_token: Optional[str] = Header(default=None)):
     items = load_problemsets()
     ps = next((item for item in items if item["id"] == ps_id), None)
     if not ps:
@@ -1500,11 +1733,23 @@ async def get_problemset(ps_id: str, x_access_token: Optional[str] = Header(defa
         and derive_problemset_status(ps) == "end_time"
     )
     if unlocked:
+        viewer = get_optional_user(request)
+        solved_ids = (
+            _distinct_ac_problem_ids_for_scope(
+                int(viewer["id"]),
+                str(viewer.get("email") or ""),
+                ps_id,
+            )
+            if viewer
+            else set()
+        )
         ps_problems = []
         for pid in ps.get("problem_ids", []):
             p_dir = DATA_DIR / pid
             if p_dir.is_dir() and not pid.startswith(("_", ".")):
-                ps_problems.append(build_problem_summary(p_dir))
+                summary = build_problem_summary(p_dir)
+                summary["is_solved"] = pid in solved_ids
+                ps_problems.append(summary)
         data["problems"] = ps_problems
     else:
         data["problems"] = []
@@ -2391,6 +2636,450 @@ async def get_submission(problem_id: str, submission_id: str, problemset_id: str
     if not privileged and problemset_id and found_scope == problemset_id and not current_scope_has_ac(problem_id, problemset_id, user_id=uid, user_email=uemail):
         raise HTTPException(status_code=404, detail="Submission sẽ hiện sau khi bạn nộp AC 1 lần ở problemset này.")
     return data
+
+
+# ------------------------- Staff submissions, rankings & exports -------------------------
+_MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+
+
+def _safe_export_segment(raw: str, fallback: str = "x") -> str:
+    """Allow only safe filename/path characters; block path traversal."""
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]", "_", str(raw or "")).strip("._-")
+    return cleaned[:80] or fallback
+
+
+def _safe_zip_entry(problem_id: str, filename: str) -> str:
+    folder = _safe_export_segment(problem_id, "problem")
+    name = _safe_export_segment(filename, "submission.txt")
+    if not name.lower().endswith(".txt"):
+        name += ".txt"
+    entry = posixpath.normpath(posixpath.join(folder, name))
+    parts = entry.split("/")
+    if entry.startswith("/") or ".." in parts or len(parts) != 2:
+        return "problem/submission.txt"
+    return entry
+
+
+def _ms_to_iso(ms: int) -> str:
+    if ms <= 0:
+        return ""
+    try:
+        return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).isoformat(timespec="seconds")
+    except (OverflowError, OSError, ValueError):
+        return ""
+
+
+def _user_lookup() -> tuple[dict[int, dict], dict[str, dict]]:
+    by_id: dict[int, dict] = {}
+    by_email: dict[str, dict] = {}
+    for u in list_users():
+        by_id[int(u["id"])] = u
+        email = str(u.get("email") or "").strip().lower()
+        if email:
+            by_email[email] = u
+    return by_id, by_email
+
+
+def _resolve_submission_user(data: dict, by_id: dict[int, dict], by_email: dict[str, dict]) -> dict:
+    uid = data.get("user_id")
+    if uid is not None:
+        try:
+            found = by_id.get(int(uid))
+            if found:
+                return found
+        except (TypeError, ValueError):
+            pass
+    email = str(data.get("user_email") or "").strip().lower()
+    if email and email in by_email:
+        return by_email[email]
+    return {
+        "id": uid if isinstance(uid, int) else 0,
+        "email": email,
+        "name": email or "",
+    }
+
+
+def _load_staff_submission_records() -> list[dict]:
+    """All submissions on disk, enriched with user identity (staff-only use)."""
+    by_id, by_email = _user_lookup()
+    records: list[dict] = []
+    for pid in sorted(existing_problem_ids()):
+        subs_root = DATA_DIR / pid / "submissions"
+        if not subs_root.exists():
+            continue
+        files: list[Path] = []
+        for child in subs_root.iterdir():
+            if child.is_dir():
+                files.extend(child.glob("*.json"))
+            elif child.suffix == ".json" and not child.name.startswith("."):
+                files.append(child)
+        for f in files:
+            try:
+                data = json.loads(f.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(data, dict):
+                continue
+            stored_ps = data.get("problemset_id")
+            if stored_ps:
+                ps_id = str(stored_ps)
+            else:
+                ps_id = "" if f.parent == subs_root or f.parent.name == "unassigned" else f.parent.name
+            u = _resolve_submission_user(data, by_id, by_email)
+            try:
+                created_ms = int(data.get("created_at") or 0)
+            except (TypeError, ValueError):
+                created_ms = 0
+            iso = _ms_to_iso(created_ms)
+            username = _username_for_user(u)
+            records.append({
+                "id": str(data.get("id") or f.stem),
+                "problem_id": pid,
+                "problemset_id": ps_id,
+                "language": str(data.get("language") or ""),
+                "overall": str(data.get("overall") or ""),
+                "created_at": created_ms,
+                "created_at_iso": iso,
+                "month": iso[:7],
+                "code": str(data.get("code") or ""),
+                "user_id": int(u.get("id") or 0),
+                "user_email": str(u.get("email") or data.get("user_email") or ""),
+                "username": username,
+                "display_name": str(u.get("name") or username),
+            })
+    records.sort(key=lambda r: r["created_at"], reverse=True)
+    return records
+
+
+def _filter_staff_records(
+    records: list[dict],
+    *,
+    username: str = "",
+    user_id: Optional[int] = None,
+    problem_id: str = "",
+    problem_set_id: str = "",
+    verdict: str = "",
+    language: str = "",
+    month: str = "",
+) -> list[dict]:
+    if month:
+        if not _MONTH_RE.match(month.strip()):
+            raise HTTPException(status_code=400, detail="Tháng không hợp lệ (định dạng YYYY-MM).")
+        month = month.strip()
+    needle = str(username or "").strip().lower()
+    pid = str(problem_id or "").strip()
+    ps_id = str(problem_set_id or "").strip()
+    v = str(verdict or "").strip().upper()
+    lang = str(language or "").strip().lower()
+    out = []
+    for r in records:
+        if needle and not (
+            needle in r["username"].lower()
+            or needle in r["display_name"].lower()
+            or needle in r["user_email"].lower()
+        ):
+            continue
+        if user_id is not None and int(r["user_id"]) != int(user_id):
+            continue
+        if pid and r["problem_id"] != pid:
+            continue
+        if ps_id and r["problemset_id"] != ps_id:
+            continue
+        if v and r["overall"].upper() != v:
+            continue
+        if lang and r["language"].lower() != lang:
+            continue
+        if month and r["month"] != month:
+            continue
+        out.append(r)
+    return out
+
+
+def _staff_submission_summary(rec: dict) -> dict:
+    return {k: v for k, v in rec.items() if k != "code"}
+
+
+def _staff_submission_export_text(rec: dict) -> str:
+    return (
+        f"Problem: {rec['problem_id']}\n"
+        f"Verdict: {rec['overall']}\n"
+        f"Language: {rec['language']}\n"
+        f"Submitted At: {rec['created_at_iso']}\n"
+        f"Username: {rec['username']}\n"
+        f"Submission ID: {rec['id']}\n"
+        "\n"
+        f"{rec['code']}"
+    )
+
+
+def _find_staff_submission(submission_id: str, problem_id: str = "") -> dict:
+    sid = str(submission_id or "").strip()
+    pid = str(problem_id or "").strip()
+    for rec in _load_staff_submission_records():
+        if rec["id"] == sid and (not pid or rec["problem_id"] == pid):
+            return rec
+    raise HTTPException(status_code=404, detail="Không tìm thấy submission.")
+
+
+@app.get("/api/management/submissions")
+async def management_list_submissions(
+    username: str = "",
+    user_id: Optional[int] = None,
+    problem_id: str = "",
+    problem_set_id: str = "",
+    verdict: str = "",
+    language: str = "",
+    month: str = "",
+    page: int = 1,
+    page_size: int = 50,
+    _: dict = Depends(require_staff),
+):
+    page = max(1, int(page or 1))
+    page_size = min(200, max(1, int(page_size or 50)))
+    matched = _filter_staff_records(
+        _load_staff_submission_records(),
+        username=username,
+        user_id=user_id,
+        problem_id=problem_id,
+        problem_set_id=problem_set_id,
+        verdict=verdict,
+        language=language,
+        month=month,
+    )
+    start = (page - 1) * page_size
+    return {
+        "submissions": [_staff_submission_summary(r) for r in matched[start : start + page_size]],
+        "total": len(matched),
+        "page": page,
+        "page_size": page_size,
+        "total_pages": max(1, (len(matched) + page_size - 1) // page_size),
+    }
+
+
+@app.get("/api/management/rankings/monthly")
+async def management_monthly_rankings(month: str = "", _: dict = Depends(require_staff)):
+    if not month.strip():
+        month = datetime.now(timezone.utc).strftime("%Y-%m")
+    if not _MONTH_RE.match(month.strip()):
+        raise HTTPException(status_code=400, detail="Tháng không hợp lệ (định dạng YYYY-MM).")
+    month = month.strip()
+    recs = _filter_staff_records(_load_staff_submission_records(), month=month)
+    agg: dict[int, dict] = {}
+    for r in recs:
+        uid = int(r["user_id"] or 0)
+        if not uid:
+            continue
+        row = agg.setdefault(uid, {
+            "user_id": uid,
+            "username": r["username"],
+            "display_name": r["display_name"],
+            "email": r["user_email"],
+            "total_submissions": 0,
+            "total_ac": 0,
+            "_ac_problems": set(),
+        })
+        row["total_submissions"] += 1
+        if r["overall"].upper() == "AC":
+            row["total_ac"] += 1
+            row["_ac_problems"].add(r["problem_id"])
+    rankings = []
+    for row in agg.values():
+        ac_problems = row.pop("_ac_problems")
+        row["unique_ac_problems"] = len(ac_problems)
+        rankings.append(row)
+    rankings.sort(
+        key=lambda r: (
+            -r["total_submissions"],
+            -r["total_ac"],
+            -r["unique_ac_problems"],
+            r["username"].lower(),
+        )
+    )
+    for rank, row in enumerate(rankings, 1):
+        row["rank"] = rank
+    return {"month": month, "rankings": rankings}
+
+
+@app.get("/api/management/submissions/export-zip")
+async def management_export_submissions_zip(
+    problem_set_id: str = "",
+    problem_id: str = "",
+    month: str = "",
+    only_ac: bool = False,
+    _: dict = Depends(require_staff),
+):
+    recs = _filter_staff_records(
+        _load_staff_submission_records(),
+        problem_id=problem_id,
+        problem_set_id=problem_set_id,
+        month=month,
+    )
+    if only_ac:
+        recs = [r for r in recs if r["overall"].upper() == "AC"]
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for r in recs:
+            fname = f"{r['username']}_{r['overall']}_{r['id']}.txt"
+            zf.writestr(_safe_zip_entry(r["problem_id"], fname), _staff_submission_export_text(r))
+    buf.seek(0)
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/zip",
+        headers={"Content-Disposition": 'attachment; filename="submission_problem_set.zip"'},
+    )
+
+
+@app.get("/api/management/submissions/{submission_id}/download")
+async def management_download_submission(
+    submission_id: str,
+    problem_id: str = "",
+    _: dict = Depends(require_staff),
+):
+    rec = _find_staff_submission(submission_id, problem_id=problem_id)
+    fname = _safe_export_segment(f"{rec['username']}_{rec['overall']}_{rec['id']}", "submission") + ".txt"
+    return Response(
+        content=_staff_submission_export_text(rec),
+        media_type="text/plain; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+
+
+@app.get("/api/management/submissions/{submission_id}")
+async def management_get_submission(
+    submission_id: str,
+    problem_id: str = "",
+    _: dict = Depends(require_staff),
+):
+    return {"submission": _find_staff_submission(submission_id, problem_id=problem_id)}
+
+
+def _distinct_ac_problem_ids_for_scope(user_id: Optional[int], user_email: str, problemset_id: str) -> set[str]:
+    """Single pass over one problemset's submissions to collect distinct AC problem ids."""
+    scope = re.sub(r"[^a-zA-Z0-9_-]", "_", (problemset_id or "").strip()) or "unassigned"
+    solved: set[str] = set()
+    for p_dir in DATA_DIR.iterdir():
+        if not p_dir.is_dir() or p_dir.name.startswith(("_", ".")) or p_dir.name in solved:
+            continue
+        scope_dir = p_dir / "submissions" / scope
+        if not scope_dir.is_dir():
+            continue
+        for f in scope_dir.glob("*.json"):
+            try:
+                data = json.loads(f.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if data.get("overall") != "AC":
+                continue
+            if not _submission_belongs_to_user(data, user_id=user_id, user_email=user_email):
+                continue
+            solved.add(p_dir.name)
+            break
+    return solved
+
+
+def _problemset_ranking_data(set_id: str, ps: dict) -> dict:
+    """Aggregated ranking only — never exposes source_code or other users' submissions."""
+    valid = existing_problem_ids()
+    problem_ids = [pid for pid in ps.get("problem_ids", []) if pid in valid]
+    by_id, by_email = _user_lookup()
+    users: dict[int, dict] = {}
+    scope = re.sub(r"[^a-zA-Z0-9_-]", "_", (set_id or "").strip()) or "unassigned"
+    for pid in problem_ids:
+        scope_dir = DATA_DIR / pid / "submissions" / scope
+        if not scope_dir.is_dir():
+            continue
+        for f in scope_dir.glob("*.json"):
+            try:
+                s = json.loads(f.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(s, dict):
+                continue
+            u = _resolve_submission_user(s, by_id, by_email)
+            try:
+                uid = int(u.get("id") or 0)
+            except (TypeError, ValueError):
+                uid = 0
+            if not uid:
+                continue
+            username = _username_for_user(u)
+            entry = users.setdefault(uid, {
+                "user_id": uid,
+                "username": username,
+                "display_name": str(u.get("name") or username),
+                "solved_count": 0,
+                "total_submissions": 0,
+                "last_ac_time": None,
+                "statuses": {p: "UNSOLVED" for p in problem_ids},
+                "attempts": {p: 0 for p in problem_ids},
+                "_ac": set(),
+            })
+            entry["total_submissions"] += 1
+            entry["attempts"][pid] = entry["attempts"].get(pid, 0) + 1
+            if s.get("overall") == "AC":
+                entry["_ac"].add(pid)
+                ts = s.get("created_at")
+                if isinstance(ts, (int, float)):
+                    entry["last_ac_time"] = (
+                        int(ts) if entry["last_ac_time"] is None else max(int(entry["last_ac_time"]), int(ts))
+                    )
+    rankings = []
+    for entry in users.values():
+        ac_ids = entry.pop("_ac")
+        entry["solved_count"] = len(ac_ids)
+        for pid in ac_ids:
+            entry["statuses"][pid] = "AC"
+        for pid, count in entry["attempts"].items():
+            if count > 0 and entry["statuses"].get(pid) != "AC":
+                entry["statuses"][pid] = "ATTEMPTED"
+        rankings.append(entry)
+    rankings.sort(
+        key=lambda r: (
+            -r["solved_count"],
+            r["last_ac_time"] if r["last_ac_time"] is not None else 10**18,
+            r["username"].lower(),
+        )
+    )
+    for rank, r in enumerate(rankings, 1):
+        r["rank"] = rank
+    return {
+        "problem_set_id": set_id,
+        "title": ps.get("title", ""),
+        "problem_ids": problem_ids,
+        "rankings": rankings,
+    }
+
+
+@app.get("/api/problem-sets/{set_id}/ranking")
+@app.get("/api/problemsets/{ps_id}/ranking")
+async def problem_set_ranking(set_id: str, ps_id: str = "", user: dict = Depends(get_current_user)):
+    target_id = set_id or ps_id
+    items = load_problemsets()
+    ps = next((item for item in items if item["id"] == target_id), None)
+    if not ps:
+        raise HTTPException(status_code=404, detail="Không tìm thấy problemset.")
+    return _problemset_ranking_data(target_id, ps)
+
+
+@app.get("/api/management/problemsets/{set_id}/solvers")
+async def management_problemset_solvers(set_id: str, _: dict = Depends(require_staff)):
+    items = load_problemsets()
+    ps = next((item for item in items if item["id"] == set_id), None)
+    if not ps:
+        raise HTTPException(status_code=404, detail="Không tìm thấy problemset.")
+    data = _problemset_ranking_data(set_id, ps)
+    solvers: dict[str, list[dict]] = {pid: [] for pid in data["problem_ids"]}
+    for row in data["rankings"]:
+        for pid in data["problem_ids"]:
+            if row["statuses"].get(pid) == "AC":
+                solvers[pid].append({
+                    "user_id": row["user_id"],
+                    "username": row["username"],
+                    "display_name": row["display_name"],
+                    "attempts": row["attempts"].get(pid, 0),
+                    "last_ac_time": row["last_ac_time"],
+                })
+    return {"problem_set_id": set_id, "solvers": solvers}
 
 
 # Serve built React UI (single-process mode) when available.
